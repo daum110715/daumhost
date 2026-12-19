@@ -135,7 +135,7 @@ try {
   page.on('pageerror', (e) => consoleErrors.push(e.message));
 
   await page.goto(`http://127.0.0.1:${uiPort}/`, { waitUntil: 'networkidle' });
-  await page.getByRole('heading', { name: '运行状态' }).waitFor({ timeout: 10_000 });
+  await page.locator('#state-word').waitFor({ state: 'visible', timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '01-overview.png'), fullPage: true });
   log('Captured 01-overview.png');
 
@@ -147,27 +147,27 @@ try {
   log('Verified Pause/Resume UI controls.');
 
   // Switch theme in Settings -> Machine
-  await page.locator('button.nav-btn', { hasText: '设置' }).click();
-  await page.getByRole('button', { name: '本机与外观' }).click();
-  await page.getByRole('button', { name: '米白 (Cream)' }).click();
+  await page.locator('button[data-group="settings"]').click();
+  await page.locator('button[data-page="machine"]').click();
+  await page.locator('button[data-theme-name="cream"]').click();
   await page.waitForFunction(
     () => document.documentElement.getAttribute('data-theme') === 'cream'
   );
   await page.screenshot({ path: path.join(shotsDir, '02-settings-cream.png'), fullPage: true });
   log('Captured 02-settings-cream.png');
-  await page.getByRole('button', { name: '深梅 (Plum)' }).click();
+  await page.locator('button[data-theme-name="plum"]').click();
 
   // Enable workspace management & shell via UI Access tab
-  await page.getByRole('button', { name: '权限与安全' }).click();
-  await page.locator('select.select').selectOption('allow');
+  await page.locator('button[data-page="access"]').click();
+  await page.locator('button[data-manage="allow"]').click();
+  await page.locator('#confirm-yes').click();
   await page.waitForFunction(
-    () => document.querySelector('select.select')?.value === 'allow',
+    () => document.querySelector('button[data-manage="allow"]')?.getAttribute('aria-pressed') === 'true',
     { timeout: 5000 }
   );
-  const shellCheckbox = page.locator('.switch-row').first().locator('input[type="checkbox"]');
-  await shellCheckbox.click();
+  await page.locator('#shell-enabled').click();
   await page.waitForFunction(
-    () => document.querySelector('.switch-row input[type="checkbox"]')?.checked === true,
+    () => document.querySelector('#shell-enabled')?.checked === true,
     { timeout: 5000 }
   );
   log('Enabled workspace management and shell from UI Access tab.');
@@ -176,7 +176,7 @@ try {
   runCli(['ws', 'add', 'demo', wsDir, '--json']);
   runCli(['run', '--src', srcDir, '--out', outDir, 'demo/echo_copy']);
 
-  // Trigger shell job and approve it by clicking the UI ApprovalBanner button
+  // Trigger shell job and approve it by clicking the UI Shell review dialog button
   const shellProc = spawn(cliBin, ['shell', '--workspace', 'demo', 'echo ui-shell-approved'], {
     env: { ...process.env, DAUMHOST_PORT: String(workerPort) },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -185,10 +185,10 @@ try {
   shellProc.stdout.on('data', (d) => (shellOut += d.toString()));
   shellProc.stderr.on('data', (d) => (shellOut += d.toString()));
 
-  await page.getByText('待审批 Shell 命令').waitFor({ timeout: 10_000 });
+  await page.getByText('服务器请求执行命令').waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '03-shell-approval.png'), fullPage: true });
   log('Captured 03-shell-approval.png');
-  await page.getByRole('button', { name: '允许本次' }).click();
+  await page.getByRole('button', { name: '仅本次允许' }).click();
 
   const shellExit = await new Promise((resolve) => shellProc.on('close', resolve));
   if (shellExit !== 0 || !shellOut.includes('ui-shell-approved')) {
@@ -197,13 +197,13 @@ try {
   log('Verified live Shell approval via UI button.');
 
   // Verify Gallery view shows collected output
-  await page.locator('button.nav-btn', { hasText: '产出文件' }).click();
+  await page.locator('button[data-page="gallery"]').click();
   await page.getByText('result.txt').waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '04-gallery.png'), fullPage: true });
   log('Captured 04-gallery.png');
 
   // Verify Live Feed view
-  await page.locator('button.nav-btn', { hasText: '实时日志' }).click();
+  await page.locator('button[data-page="feed"]').click();
   await page.getByText('daumhostd 已启动').waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '05-feed.png'), fullPage: true });
   log('Captured 05-feed.png');
