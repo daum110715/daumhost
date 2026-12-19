@@ -24,6 +24,12 @@ interface TauriGlobal {
   core?: {
     invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   };
+  event?: {
+    listen: <T = unknown>(
+      event: string,
+      handler: (event: { payload: T }) => void
+    ) => Promise<() => void>;
+  };
   window?: {
     getCurrentWindow: () => TauriWindowHandle;
   };
@@ -91,6 +97,54 @@ export function tellWindowLook(): void {
   const edge = cssColorHex('var(--line)');
   const tones = ['busy', 'ok', 'wait', 'bad', 'off'].map((name) => cssColorHex(`var(--${name})`));
   void invoke('apply_window_look', { dark, ground, edge, tones }).catch(() => {});
+}
+
+export function openBrowser(): void {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (invoke) {
+    void invoke('open_browser').catch(() => window.open(window.location.href, '_blank'));
+    return;
+  }
+  window.open(window.location.href, '_blank');
+}
+
+export function openLog(): Promise<boolean> {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (invoke) {
+    return invoke('open_log')
+      .then(() => true)
+      .catch(() => false);
+  }
+  return Promise.resolve(false);
+}
+
+export async function elevateRestart(): Promise<string> {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) return 'error:unsupported';
+  try {
+    return await invoke<string>('elevate_restart');
+  } catch (err) {
+    return `error:${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+export function listenWindowActive(cb: (active: boolean) => void): () => void {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return () => {};
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  void listen<boolean>('active', (ev) => {
+    if (!disposed) cb(Boolean(ev.payload));
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
 }
 
 export function applyThemeWithTransition(

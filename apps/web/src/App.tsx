@@ -9,6 +9,7 @@ import {
   applyThemeWithTransition,
   cssColorHex,
   isFramed,
+  listenWindowActive,
   paintFavicon,
   tellWindowLook,
   themeOf
@@ -113,6 +114,9 @@ export function App() {
         e.preventDefault();
       }
     };
+    const unlistenActive = listenWindowActive((active) => {
+      document.documentElement.classList.toggle('inactive', !active);
+    });
     window.addEventListener('hashchange', onHash);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
@@ -120,6 +124,7 @@ export function App() {
     window.addEventListener('drop', onDragDrop);
     window.addEventListener('contextmenu', onContextMenu);
     return () => {
+      unlistenActive();
       window.removeEventListener('hashchange', onHash);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);

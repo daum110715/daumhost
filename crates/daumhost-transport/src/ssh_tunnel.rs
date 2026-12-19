@@ -111,6 +111,14 @@ impl SshTunnelSupervisor {
     }
 }
 
+fn is_ssh_debug_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("debug:")
+        || t.starts_with("debug1:")
+        || t.starts_with("debug2:")
+        || t.starts_with("debug3:")
+}
+
 fn via_host(via: &str) -> String {
     reqwest::Url::parse(via)
         .ok()
@@ -255,6 +263,9 @@ async fn run_loop(
                 });
                 match ctrl_rx.recv().await {
                     Some(TunnelControl::Update { ssh: s, paused: p }) => {
+                        if s.via != ssh.via {
+                            via_failed_at = None;
+                        }
                         ssh = s;
                         paused = p;
                         tries = 0;
@@ -298,7 +309,7 @@ async fn run_loop(
         loop {
             tokio::select! {
                 Some(line) = line_rx.recv() => {
-                    if !line.starts_with("debug") {
+                    if !is_ssh_debug_line(&line) {
                         let _ = events.send(TunnelEvent::Log { kind: "ssh".into(), text: line.clone() });
                     }
                     let lower = line.to_lowercase();
@@ -338,10 +349,24 @@ async fn run_loop(
                             since: Some(now_ms()),
                             ..Default::default()
                         });
+                        let _ = events.send(TunnelEvent::Log {
+                            kind: "tunnel".into(),
+                            text: format!("隧道已建立：服务器的 127.0.0.1:{remote_port} 已连接到本机的任务服务"),
+                        });
                         let _ = events.send(TunnelEvent::Up { port: remote_port });
                     }
                 }
                 _ = child.wait() => {
+                    // Drain any remaining stderr lines buffered by the reader task.
+                    while let Ok(line) = line_rx.try_recv() {
+                        if !is_ssh_debug_line(&line) {
+                            let _ = events.send(TunnelEvent::Log { kind: "ssh".into(), text: line.clone() });
+                        }
+                        err_lines.push(line);
+                        if err_lines.len() > 60 {
+                            err_lines.remove(0);
+                        }
+                    }
                     break;
                 }
                 ctrl = ctrl_rx.recv() => {
@@ -377,7 +402,15 @@ async fn run_loop(
         let lower = joined.to_lowercase();
         let said = err_lines
             .iter()
-            .filter(|l| !l.trim().is_empty() && !l.starts_with("debug"))
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty()
+                    && !is_ssh_debug_line(t)
+                    && !t.starts_with("OpenSSH")
+                    && !t.starts_with("Authenticated")
+                    && !t.starts_with("Transferred")
+                    && !t.starts_with("Bytes per")
+            })
             .rev()
             .take(2)
             .cloned()
@@ -390,6 +423,7 @@ async fn run_loop(
         if lower.contains("permission denied")
             || lower.contains("host key verification failed")
             || lower.contains("could not resolve hostname")
+            || lower.contains("enoent")
         {
             set_state(TunnelState {
                 state: "auth".into(),
@@ -402,6 +436,9 @@ async fn run_loop(
             });
             match ctrl_rx.recv().await {
                 Some(TunnelControl::Update { ssh: s, paused: p }) => {
+                    if s.via != ssh.via {
+                        via_failed_at = None;
+                    }
                     ssh = s;
                     paused = p;
                     tries = 0;
@@ -423,7 +460,11 @@ async fn run_loop(
             });
             let _ = events.send(TunnelEvent::Log {
                 kind: "tunnel".into(),
-                text: format!("经由 {} 没有连通，改为直接连接服务器", via_host(&ssh.via)),
+                text: format!(
+                    "经由 {} 没有连通{}，改为直接连接服务器（10 分钟后再试经由）",
+                    via_host(&ssh.via),
+                    if said.is_empty() { String::new() } else { format!("（{said}）") }
+                ),
             });
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;

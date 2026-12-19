@@ -78,6 +78,7 @@ pub fn build_worker_router(service: Arc<dyn ControlService>, sessions: SessionMa
         .route("/browse", post(handle_browse))
         .route("/clip", post(handle_clip))
         .route("/power", post(handle_power))
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -113,6 +114,10 @@ async fn handle_power(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let session = make_session("local-http");
+    let hello = st.service.hello(&session).await;
+    if !hello.accepting {
+        return (StatusCode::SERVICE_UNAVAILABLE, "daumhost paused").into_response();
+    }
     let req: PowerRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -152,6 +157,10 @@ async fn handle_clip(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let session = make_session("local-http");
+    let hello = st.service.hello(&session).await;
+    if !hello.accepting {
+        return (StatusCode::SERVICE_UNAVAILABLE, "daumhost paused").into_response();
+    }
     let req: ClipSetRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -208,6 +217,10 @@ async fn handle_workspace(
         .map(|s| s.contains("application/x-ndjson"))
         .unwrap_or(false);
     let session = make_session("local-http");
+    let hello = st.service.hello(&session).await;
+    if !hello.accepting {
+        return (StatusCode::SERVICE_UNAVAILABLE, "daumhost paused").into_response();
+    }
     let sid = st.sessions.open(session.clone());
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -257,13 +270,29 @@ async fn handle_browse(
     if body.len() > 1024 * 1024 {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
-    let req: BrowseRequest = serde_json::from_slice(&body).unwrap_or(BrowseRequest { path: None });
+    let req: BrowseRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Json(BrowseReply {
+                ok: false,
+                path: None,
+                entries: vec![],
+                more: 0,
+                error: Some(e.to_string()),
+            })
+            .into_response();
+        }
+    };
     let wants_ndjson = headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.contains("application/x-ndjson"))
         .unwrap_or(false);
     let session = make_session("local-http");
+    let hello = st.service.hello(&session).await;
+    if !hello.accepting {
+        return (StatusCode::SERVICE_UNAVAILABLE, "daumhost paused").into_response();
+    }
     let sid = st.sessions.open(session.clone());
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -316,12 +345,22 @@ async fn handle_job(
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.eq_ignore_ascii_case("gzip"))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let raw = if is_gzip {
         let mut decoder = GzDecoder::new(&body[..]).take((MAX_JOB_BODY_DECOMPRESSED + 1) as u64);
         let mut out = Vec::new();
         if decoder.read_to_end(&mut out).is_err() || out.len() > MAX_JOB_BODY_DECOMPRESSED {
-            return (StatusCode::BAD_REQUEST, "invalid or oversized gzip payload").into_response();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (cancel_tx, _) = watch::channel(false);
+            let _ = ev_tx.send(StreamEvent::Done {
+                reply: JobReply {
+                    ok: false,
+                    code: None,
+                    log: "invalid or oversized gzip payload\n".into(),
+                    files: Default::default(),
+                },
+            });
+            return gzip_ndjson_response(ev_rx, cancel_tx);
         }
         out
     } else {
@@ -330,7 +369,19 @@ async fn handle_job(
 
     let req: JobRequest = match serde_json::from_slice(&raw) {
         Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("invalid job payload: {e}")).into_response(),
+        Err(e) => {
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (cancel_tx, _) = watch::channel(false);
+            let _ = ev_tx.send(StreamEvent::Done {
+                reply: JobReply {
+                    ok: false,
+                    code: None,
+                    log: format!("invalid job payload: {e}\n"),
+                    files: Default::default(),
+                },
+            });
+            return gzip_ndjson_response(ev_rx, cancel_tx);
+        }
     };
 
     let session = make_session("local-http");
@@ -353,7 +404,7 @@ async fn handle_job(
             Ok(r) => r,
             Err(e) => JobReply {
                 ok: false,
-                code: Some(1),
+                code: None,
                 log: format!("{e}\n"),
                 files: Default::default(),
             },

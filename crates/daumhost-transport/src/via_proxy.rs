@@ -53,10 +53,11 @@ pub async fn resolve_host(host: &str) -> CoreResult<String> {
     tokio::pin!(doh);
 
     let first = tokio::select! {
-        Ok(mut addrs) = &mut sys => {
-            addrs.find(|a| a.is_ipv4()).map(|a| a.ip().to_string())
-        }
-        Ok(ip) = &mut doh => Some(ip),
+        res = &mut sys => match res {
+            Ok(mut addrs) => addrs.find(|a| a.is_ipv4()).map(|a| a.ip().to_string()),
+            Err(_) => None,
+        },
+        res = &mut doh => res.ok(),
     };
 
     if let Some(ip) = first {

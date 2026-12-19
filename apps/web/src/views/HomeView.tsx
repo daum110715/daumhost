@@ -11,7 +11,15 @@ import {
 import { postAction } from '../api';
 import { SparkChart } from '../components/Charts';
 import type { PageId } from '../components/Rail';
-import { formatAgo, formatBytesShort, formatClock, formatTook, formatUptime } from '../host';
+import {
+  elevateRestart,
+  formatAgo,
+  formatBytesShort,
+  formatClock,
+  formatTook,
+  formatUptime,
+  isFramed
+} from '../host';
 import type { DaemonUiState } from '../types';
 
 interface HomeViewProps {
@@ -28,9 +36,12 @@ const bytes = (n: number) =>
 
 export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept }: HomeViewProps) {
   const [openJobs, setOpenJobs] = useState<Set<number>>(() => new Set());
+  const [elevateNote, setElevateNote] = useState('');
+  const [flyingElevate, setFlyingElevate] = useState<boolean | null>(null);
   const jobsSeenRef = useRef<Set<number> | null>(null);
   const clipShownRef = useRef<string>('');
   const clipFillRef = useRef<HTMLElement>(null);
+  const framed = isFramed();
 
   const t = state.tunnel;
   const many = state.running.length;
@@ -349,7 +360,7 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
           </span>
         </div>
         <div className="panel">
-          {state.platform === 'win32' && state.elevate.admin && (
+          {state.platform === 'win32' && (
             <div className="machine-row" id="admin">
               <label>
                 <span className="text">
@@ -358,11 +369,58 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
                     id="elevate-hint"
                     style={{ display: 'block', fontSize: '12.5px', color: 'var(--ink-3)' }}
                   >
-                    正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。
+                    {elevateNote ||
+                      (state.elevate.admin
+                        ? '正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。'
+                        : state.elevate.on
+                          ? '下次启动时会请求「用户账户控制」以管理员身份运行。'
+                          : '已关闭启动时自动提权，当前以普通权限运行。')}
                   </small>
                 </span>
-                <input type="checkbox" id="elevate" role="switch" checked disabled readOnly />
+                <input
+                  type="checkbox"
+                  id="elevate"
+                  role="switch"
+                  checked={flyingElevate ?? (state.elevate.admin || state.elevate.on)}
+                  onChange={async (e) => {
+                    const on = e.target.checked;
+                    setElevateNote('');
+                    setFlyingElevate(on);
+                    try {
+                      const next = await postAction<DaemonUiState>('/elevate', { on }, true);
+                      onRefresh(next);
+                    } catch (err) {
+                      setElevateNote(err instanceof Error ? err.message : '操作失败');
+                    } finally {
+                      setFlyingElevate(null);
+                    }
+                  }}
+                />
               </label>
+              {!state.elevate.admin && framed && (
+                <button
+                  type="button"
+                  id="elevate-now"
+                  onClick={async (e) => {
+                    const btn = e.currentTarget;
+                    setElevateNote('');
+                    void act(
+                      btn,
+                      async () => {
+                        const res = await elevateRestart();
+                        if (res === 'ok') return true;
+                        if (res === 'busy') setElevateNote('当前有任务正在运行，请等待结束后再重新启动。');
+                        else if (res === 'cancelled') setElevateNote('已取消「用户账户控制」授权。');
+                        else setElevateNote(`无法以管理员身份重新启动（${res}）。`);
+                        return false;
+                      },
+                      false
+                    );
+                  }}
+                >
+                  以管理员身份重新启动
+                </button>
+              )}
             </div>
           )}
           <div className="charts">

@@ -137,6 +137,20 @@ function cmdBuild(args) {
       executable: rule.executable,
     };
   }
+  // Cross-platform web bundle assets staged as web__index.html, web__assets__*.js, etc.
+  for (const entry of fs.readdirSync(assetsDir)) {
+    if (!entry.startsWith('web__')) continue;
+    const fullPath = path.join(assetsDir, entry);
+    if (!fs.statSync(fullPath).isFile()) continue;
+    const target = entry.replace(/__/g, '/');
+    const { size, sha256 } = sha256File(fullPath);
+    files[target] = {
+      sha256,
+      size,
+      asset: entry,
+      executable: false,
+    };
+  }
 
   const matchedCount = Object.keys(files).length;
   if (matchedCount === 0) {

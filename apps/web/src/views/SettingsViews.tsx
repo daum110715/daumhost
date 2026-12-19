@@ -13,7 +13,7 @@ import {
 import { postAction } from '../api';
 import type { ConfirmState } from '../components/Dialogs';
 import { SETTINGS_PAGES, type PageId } from '../components/Rail';
-import { formatAgo, formatClock, formatDay, formatUptime } from '../host';
+import { formatAgo, formatClock, formatDay, formatUptime, isFramed, openLog } from '../host';
 import type { DaemonUiState, ThemeName } from '../types';
 
 interface SettingsSharedProps {
@@ -1332,7 +1332,13 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               id="log-open"
               onClick={(e) => {
                 ticked(e.currentTarget);
-                void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
+                if (isFramed()) {
+                  void openLog().then((ok) => {
+                    if (!ok) void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
+                  });
+                } else {
+                  void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
+                }
               }}
             >
               打开日志

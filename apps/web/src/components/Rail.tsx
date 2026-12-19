@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { drawRailIcon, ticked, useCountUp } from '../anim';
-import { getTauriWindow } from '../host';
+import { getTauriWindow, openBrowser } from '../host';
 
 export type PageId =
   | 'home'
@@ -279,7 +279,7 @@ export function Rail({
             title="在浏览器中打开"
             onClick={(e) => {
               ticked(e.currentTarget);
-              window.open(window.location.href, '_blank');
+              openBrowser();
             }}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">

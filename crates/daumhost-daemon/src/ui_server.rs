@@ -6,7 +6,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use daumhost_core::approval::strip_verbatim_prefix;
 use daumhost_core::config::{ManageMode, ShellRule, WorkspaceEntry};
+use daumhost_core::protocol::MAX_CLIP_BYTES;
+use daumhost_core::workspace::within_path;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -36,6 +39,14 @@ fn check_local_host(headers: &HeaderMap) -> Result<(), StatusCode> {
 
 fn check_post_guard(headers: &HeaderMap, app: &DaemonApp, sensitive: bool) -> Result<(), StatusCode> {
     check_local_host(headers)?;
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if !origin.is_empty()
+            && !origin.starts_with("http://127.0.0.1")
+            && !origin.starts_with("http://localhost")
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let hdr = headers
         .get("x-daumhost")
         .and_then(|v| v.to_str().ok())
@@ -53,6 +64,19 @@ fn check_post_guard(headers: &HeaderMap, app: &DaemonApp, sensitive: bool) -> Re
         }
     }
     Ok(())
+}
+
+fn resolve_safe_child(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.contains('\0') {
+        return None;
+    }
+    let root_canon = strip_verbatim_prefix(&std::fs::canonicalize(root).ok()?);
+    let candidate = root_canon.join(rel);
+    let cand_canon = strip_verbatim_prefix(&std::fs::canonicalize(&candidate).ok()?);
+    if !within_path(&cand_canon, &root_canon) {
+        return None;
+    }
+    Some(cand_canon)
 }
 
 pub fn build_ui_router(app: Arc<DaemonApp>, web_dist: PathBuf) -> Router {
@@ -76,6 +100,11 @@ pub fn build_ui_router(app: Arc<DaemonApp>, web_dist: PathBuf) -> Router {
         .route("/manage", post(post_manage))
         .route("/manage/decide", post(post_manage_decide))
         .route("/clipboard", post(post_clipboard))
+        .route(
+            "/clip",
+            post(post_clip_ingest).layer(axum::extract::DefaultBodyLimit::max(MAX_CLIP_BYTES)),
+        )
+        .route("/elevate", post(post_elevate))
         .route("/theme", post(post_theme))
         .route("/autostart", post(post_autostart))
         .route("/shortcut", post(post_shortcut))
@@ -141,10 +170,10 @@ async fn serve_web_asset(
     if let Err(c) = check_local_host(&headers) {
         return c.into_response();
     }
-    if rel.contains("..") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let file = st.web_dist.join("assets").join(&rel);
+    let assets_root = st.web_dist.join("assets");
+    let Some(file) = resolve_safe_child(&assets_root, &rel) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     match std::fs::read(&file) {
         Ok(bytes) => {
             let ct = content_type_for(&file);
@@ -167,22 +196,65 @@ async fn serve_keep_file(
     if let Err(c) = check_local_host(&headers) {
         return c.into_response();
     }
-    if rel.contains("..") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let file = st.app.keep_dir.join(&rel);
+    let Some(file) = resolve_safe_child(&st.app.keep_dir, &rel) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(ct) = crate::service::is_media_ext(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     if !file.is_file() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match std::fs::read(&file) {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", content_type_for(&file))
-            .header("accept-ranges", "bytes")
-            .body(Body::from(bytes))
-            .unwrap(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let Ok(bytes) = std::fs::read(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total = bytes.len();
+    if let Some(range_hdr) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+            let mut parts = spec.splitn(2, '-');
+            let start_s = parts.next().unwrap_or("").trim();
+            let end_s = parts.next().unwrap_or("").trim();
+            let parsed = if start_s.is_empty() {
+                end_s.parse::<usize>().ok().map(|n| (total.saturating_sub(n), total.saturating_sub(1)))
+            } else {
+                start_s.parse::<usize>().ok().map(|s| {
+                    let e = if end_s.is_empty() {
+                        total.saturating_sub(1)
+                    } else {
+                        end_s.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
+                    };
+                    (s, e)
+                })
+            };
+            if let Some((start, end)) = parsed {
+                if total == 0 || start >= total || start > end {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header("content-range", format!("bytes */{total}"))
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                let slice = bytes[start..=end].to_vec();
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-type", ct)
+                    .header("accept-ranges", "bytes")
+                    .header("cache-control", "private, max-age=300")
+                    .header("content-range", format!("bytes {start}-{end}/{total}"))
+                    .header("content-length", slice.len().to_string())
+                    .body(Body::from(slice))
+                    .unwrap();
+            }
+        }
     }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", ct)
+        .header("accept-ranges", "bytes")
+        .header("cache-control", "private, max-age=300")
+        .header("content-length", total.to_string())
+        .body(Body::from(bytes))
+        .unwrap()
 }
 
 async fn get_state(State(st): State<UiState>, headers: HeaderMap) -> Response {
@@ -196,32 +268,10 @@ async fn get_tray(State(st): State<UiState>, headers: HeaderMap) -> Response {
     if let Err(c) = check_local_host(&headers) {
         return c.into_response();
     }
-    let tunnel = st.app.tunnel_state();
-    let rt = st.app.runtime.read().unwrap();
-    let mode = if !rt.running_ui.is_empty() {
-        "busy"
-    } else if tunnel.state == "up" {
-        "idle"
-    } else {
-        tunnel.state.as_str()
-    };
-    let tip = format!("daumhost · {mode}");
-    let pause_label = if tunnel.state == "off" {
-        "恢复接收任务"
-    } else {
-        "暂停接收任务"
-    };
-    let text = format!(
-        "{mode}\n{tip}\n{pause_label}\n\n\n\n{}\n{}\n0\n{}\n{}",
-        if rt.config.autostart { "1" } else { "0" },
-        if rt.config.shortcut { "1" } else { "0" },
-        if rt.config.clipboard { "1" } else { "0" },
-        if rt.config.rest { "1" } else { "0" },
-    );
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/plain; charset=utf-8")
-        .body(Body::from(text))
+        .body(Body::from(st.app.tray_text()))
         .unwrap()
 }
 
@@ -278,6 +328,7 @@ async fn post_pause(State(st): State<UiState>, headers: HeaderMap) -> Response {
     st.app.manage_approvals.clear();
     st.app.opened_folders.clear();
     st.app.sync_tunnel_from_config();
+    st.app.sync_keep_awake();
     st.app.note("daumhost", "已暂停接收任务，隧道已关闭");
     Json(st.app.ui_state_json()).into_response()
 }
@@ -293,6 +344,7 @@ async fn post_resume(State(st): State<UiState>, headers: HeaderMap) -> Response 
     }
     st.app.scheduler.set_accepting(true);
     st.app.sync_tunnel_from_config();
+    st.app.sync_keep_awake();
     st.app.note("daumhost", "已恢复接收任务");
     Json(st.app.ui_state_json()).into_response()
 }
@@ -326,42 +378,60 @@ async fn post_config(
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    let mut need_reconnect = false;
-    if let Some(ssh) = patch.ssh {
+    // Validate every section BEFORE mutating or saving config.json (no partial persistence on 400).
+    let parsed_ssh = if let Some(ssh) = patch.ssh {
         let target = ssh.target.trim().to_string();
         let port = ssh.port.trim().to_string();
         let via = ssh.via.trim().to_string();
-        if !port.is_empty() && !port.chars().all(|c| c.is_ascii_digit()) {
+        if !port.is_empty() && (port.len() > 5 || !port.chars().all(|c| c.is_ascii_digit())) {
             return err_400("端口必须是数字");
         }
         if target.starts_with('-') || target.chars().any(char::is_whitespace) {
             return err_400("SSH 地址的格式应为「用户名@服务器」");
         }
-        let mut rt = st.app.runtime.write().unwrap();
-        if rt.config.ssh.target != target || rt.config.ssh.port != port || rt.config.ssh.via != via {
-            need_reconnect = true;
-            rt.config.ssh.target = target;
-            rt.config.ssh.port = port;
-            rt.config.ssh.via = via;
+        if !via.is_empty()
+            && !via.starts_with("http://")
+            && !via.starts_with("https://")
+        {
+            return err_400("经由地址应以 http:// 或 https:// 开头");
         }
-        let _ = st.app.save_config_locked(&rt.config);
-    }
-    if let Some(relay) = patch.relay {
-        let mut rt = st.app.runtime.write().unwrap();
-        if rt.config.relay != relay {
-            need_reconnect = true;
-            rt.config.relay = relay;
-        }
-        let _ = st.app.save_config_locked(&rt.config);
-    }
-    if let Some(ws) = patch.workspaces {
-        let mut checked = match st.app.validate_and_apply_workspaces(ws) {
-            Ok(v) => v,
+        Some((target, port, via))
+    } else {
+        None
+    };
+
+    let parsed_ws = if let Some(ws) = patch.workspaces {
+        match st.app.validate_and_apply_workspaces(ws) {
+            Ok(mut v) => {
+                st.app.adopt_new_workspaces(&mut v);
+                Some(v)
+            }
             Err(e) => return err_400(e),
-        };
-        st.app.adopt_new_workspaces(&mut checked);
+        }
+    } else {
+        None
+    };
+
+    let mut need_reconnect = false;
+    {
         let mut rt = st.app.runtime.write().unwrap();
-        rt.config.workspaces = checked;
+        if let Some((target, port, via)) = parsed_ssh {
+            if rt.config.ssh.target != target || rt.config.ssh.port != port || rt.config.ssh.via != via {
+                need_reconnect = true;
+                rt.config.ssh.target = target;
+                rt.config.ssh.port = port;
+                rt.config.ssh.via = via;
+            }
+        }
+        if let Some(relay) = patch.relay {
+            if rt.config.relay != relay {
+                need_reconnect = true;
+                rt.config.relay = relay;
+            }
+        }
+        if let Some(ws) = parsed_ws {
+            rt.config.workspaces = ws;
+        }
         let _ = st.app.save_config_locked(&rt.config);
     }
     st.app.note("daumhost", "设置已保存");
@@ -472,6 +542,12 @@ async fn post_shell_decide(
     if let Err(e) = st.app.shell_approvals.decide(&body.id, body.action.clone()) {
         return err_400(e);
     }
+    let label = match body.action.as_str() {
+        "once" => "允许这一次",
+        "remember" => "总是允许",
+        _ => "拒绝",
+    };
+    st.app.note("shell", &format!("Shell 请求已处理：{label}（{}）", pending.command));
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
 }
@@ -527,7 +603,12 @@ async fn post_manage(
         st.app.manage_approvals.clear();
     }
     st.app.opened_folders.clear();
-    st.app.note("daumhost", &format!("服务器管理工作区：{}", parsed.as_str()));
+    let mode_zh = match parsed {
+        ManageMode::Off => "不允许",
+        ManageMode::Ask => "每次询问",
+        ManageMode::Allow => "直接允许",
+    };
+    st.app.note("daumhost", &format!("服务器管理工作区：{mode_zh}"));
     Json(st.app.ui_state_json()).into_response()
 }
 
@@ -569,6 +650,53 @@ async fn post_clipboard(
 #[derive(Deserialize)]
 struct ThemeBody {
     name: String,
+}
+
+async fn post_clip_ingest(
+    State(st): State<UiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, false) {
+        return c.into_response();
+    }
+    if body.len() > MAX_CLIP_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let ct = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = if ct.starts_with("image/") {
+        "image"
+    } else {
+        "text"
+    };
+    st.app.clip_in(kind, body.to_vec());
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn post_elevate(
+    State(st): State<UiState>,
+    headers: HeaderMap,
+    Json(body): Json<BoolBody>,
+) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, true) {
+        return c.into_response();
+    }
+    if let Err(e) = st.app.set_elevate(body.on) {
+        return err_400(e);
+    }
+    st.app.note(
+        "daumhost",
+        if body.on {
+            "开机自动提权：已开启"
+        } else {
+            "开机自动提权：已关闭"
+        },
+    );
+    Json(st.app.ui_state_json()).into_response()
 }
 
 async fn post_theme(
@@ -651,6 +779,7 @@ async fn post_rest_on(State(st): State<UiState>, headers: HeaderMap) -> Response
         rt.config.rest = true;
         let _ = st.app.save_config_locked(&rt.config);
     }
+    st.app.sync_keep_awake();
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
 }
@@ -664,6 +793,7 @@ async fn post_rest_off(State(st): State<UiState>, headers: HeaderMap) -> Respons
         rt.config.rest = false;
         let _ = st.app.save_config_locked(&rt.config);
     }
+    st.app.sync_keep_awake();
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
 }
@@ -684,11 +814,20 @@ async fn post_reveal(
         return c.into_response();
     }
     let p = PathBuf::from(&body.path);
-    let allowed = p.starts_with(&st.app.keep_dir) || p == st.app.log_path;
-    if !allowed || !p.exists() {
+    let Ok(p_canon) = std::fs::canonicalize(&p) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let p_clean = strip_verbatim_prefix(&p_canon);
+    let keep_ok = std::fs::canonicalize(&st.app.keep_dir)
+        .map(|k| within_path(&p_clean, &strip_verbatim_prefix(&k)))
+        .unwrap_or(false);
+    let log_ok = std::fs::canonicalize(&st.app.log_path)
+        .map(|l| daumhost_core::workspace::same_path(&p_clean, &strip_verbatim_prefix(&l)))
+        .unwrap_or(false);
+    if !keep_ok && !log_ok {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let _ = st.app.platform.reveal_path(&p, body.show);
+    let _ = st.app.platform.reveal_path(&p_clean, body.show);
     Json(st.app.ui_state_json()).into_response()
 }
 

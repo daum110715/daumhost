@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use chrono::Local;
 use daumhost_core::approval::{
-    matches_shell_rule, new_manage_pending, new_shell_pending, shell_mode, validate_shell_request,
-    ApprovalQueue, ManagePendingItem, OpenedFolders, ShellPendingItem,
+    matches_shell_rule, new_manage_pending, new_shell_pending, shell_mode, strip_verbatim_prefix,
+    validate_shell_request, ApprovalQueue, ManagePendingItem, OpenedFolders, ShellPendingItem,
 };
 use daumhost_core::config::{AppConfig, ManageMode, ShellRule, WorkspaceEntry};
 use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
@@ -18,25 +18,73 @@ use daumhost_core::scheduler::JobScheduler;
 use daumhost_core::session::{ControlService, SessionInfo, SessionManager};
 use daumhost_core::workspace::{
     adopt_legacy_env, collect_outputs_default, command_of, fill_vars, full_path, is_valid_env_key,
-    is_valid_name, list_folder, missing_env, offer_workspaces, plan_workspace_change,
-    resolve_workspaces, uploadable, within_path,
+    is_valid_name, list_folder, missing_env, natural_cmp, offer_workspaces, plan_workspace_change,
+    resolve_workspaces, same_path, uploadable, within_path,
 };
 use daumhost_platform::{PlatformAdapter, TelemetrySnapshot};
 use daumhost_transport::relay::{RelayEvent, RelayPeer, RelaySupervisor, TransportStatus};
 use daumhost_transport::ssh_tunnel::{SshTunnelSupervisor, TunnelEvent, TunnelState};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch};
 
 const SCREEN_IDLE_SECS: u64 = 60;
 const HIBERNATE_IDLE_SECS: u64 = 300;
 const HIBERNATE_DELAY_SECS: u64 = 5;
+const REST_QUIET_MS: i64 = 30 * 60 * 1000;
+const CLIP_DEBOUNCE_MS: u64 = 600;
+const CLIP_RETRY_SECS: u64 = 15;
+const CLIP_MAX_TRIES: u32 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipLast {
+    pub way: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub size: usize,
+    pub at: i64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub again: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipGoing {
+    pub way: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub size: usize,
+    pub sent: usize,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipOutboxItem {
+    pub kind: String,
+    pub data: Vec<u8>,
+    pub digest: String,
+    pub tries: u32,
+}
+
+#[derive(Debug, Clone)]
+struct TrayTell {
+    key: String,
+    at: i64,
+    title: String,
+    text: String,
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -140,6 +188,14 @@ pub struct RuntimeState {
     pub worker_error: Option<String>,
     pub quitting: bool,
     pub update: UpdateRuntimeState,
+    pub clip_last: Option<ClipLast>,
+    pub clip_going: Option<ClipGoing>,
+    pub clip_outbox: Option<ClipOutboxItem>,
+    pub clip_have: Option<String>,
+    pub clip_sending: bool,
+    pub clip_seq: u64,
+    pub telemetry_started: bool,
+    pub tray_again: bool,
 }
 
 pub struct DaemonApp {
@@ -149,8 +205,10 @@ pub struct DaemonApp {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub log_path: PathBuf,
+    pub no_elevate_path: PathBuf,
     pub jobs_dir: PathBuf,
     pub keep_dir: PathBuf,
+    pub web_dist: Mutex<Option<PathBuf>>,
     pub shell_token: String,
     pub boot_id: String,
     pub device_id: DeviceId,
@@ -167,6 +225,12 @@ pub struct DaemonApp {
     pub relay: Mutex<Option<RelaySupervisor>>,
     pub runtime: RwLock<RuntimeState>,
     pub sse_tx: broadcast::Sender<String>,
+    self_ref: OnceLock<Weak<DaemonApp>>,
+    sse_pending: AtomicBool,
+    keep_awake_on: AtomicBool,
+    last_busy_ms: AtomicI64,
+    asking: Mutex<Option<TrayTell>>,
+    told_ids: Mutex<HashSet<String>>,
 }
 
 impl DaemonApp {
@@ -178,6 +242,7 @@ impl DaemonApp {
         let _ = fs::create_dir_all(&data_dir);
         let config_path = data_dir.join("config.json");
         let log_path = data_dir.join("daumhost.log");
+        let no_elevate_path = data_dir.join("no-elevate");
         let jobs_dir = data_dir.join("jobs");
         let keep_dir = data_dir.join("out");
         let _ = fs::remove_dir_all(&jobs_dir);
@@ -216,7 +281,7 @@ impl DaemonApp {
             last_seen_ms: now_ms(),
         });
 
-        let (sse_tx, _) = broadcast::channel(64);
+        let (sse_tx, _) = broadcast::channel(256);
         let today_date = Local::now().format("%Y-%m-%d").to_string();
 
         let app = Arc::new(Self {
@@ -224,8 +289,10 @@ impl DaemonApp {
             data_dir,
             config_path,
             log_path,
+            no_elevate_path,
             jobs_dir,
             keep_dir,
+            web_dist: Mutex::new(None),
             shell_token: uuid::Uuid::new_v4().simple().to_string(),
             boot_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
             device_id,
@@ -251,10 +318,10 @@ impl DaemonApp {
                 today_done: 0,
                 today_failed: 0,
                 machine: MachineHistory {
-                    t: now_ms(),
-                    cpu: vec![initial_sample.cpu_pct],
-                    mem: vec![initial_sample.mem_pct],
-                    gpu: initial_sample.gpu_pct.map(|g| vec![g]),
+                    t: 0,
+                    cpu: Vec::new(),
+                    mem: Vec::new(),
+                    gpu: None,
                     cpu_name: initial_sample.cpu_name,
                     cores: initial_sample.cores,
                     mem_total: initial_sample.mem_total,
@@ -270,11 +337,278 @@ impl DaemonApp {
                     available: None,
                     rollback_version,
                 },
+                clip_last: None,
+                clip_going: None,
+                clip_outbox: None,
+                clip_have: None,
+                clip_sending: false,
+                clip_seq: 0,
+                telemetry_started: false,
+                tray_again: false,
             }),
             sse_tx,
+            self_ref: OnceLock::new(),
+            sse_pending: AtomicBool::new(false),
+            keep_awake_on: AtomicBool::new(false),
+            last_busy_ms: AtomicI64::new(now_ms()),
+            asking: Mutex::new(None),
+            told_ids: Mutex::new(HashSet::new()),
         });
+        let _ = app.self_ref.set(Arc::downgrade(&app));
         app.restock_shelf();
+        app.sync_keep_awake();
         app
+    }
+
+    pub fn set_web_dist(&self, path: PathBuf) {
+        *self.web_dist.lock().unwrap() = Some(path);
+    }
+
+    pub fn set_worker_error(&self, err: Option<String>) {
+        self.runtime.write().unwrap().worker_error = err;
+        self.broadcast_state();
+    }
+
+    pub fn elevate_enabled(&self) -> bool {
+        cfg!(windows) && !self.no_elevate_path.exists()
+    }
+
+    pub fn set_elevate(&self, on: bool) -> CoreResult<()> {
+        if on {
+            let _ = fs::remove_file(&self.no_elevate_path);
+        } else {
+            let _ = fs::create_dir_all(&self.data_dir);
+            fs::write(&self.no_elevate_path, b"0")?;
+        }
+        self.broadcast_state();
+        Ok(())
+    }
+
+    pub fn sync_keep_awake(&self) {
+        let now = now_ms();
+        if self.is_busy_now() {
+            self.last_busy_ms.store(now, Ordering::Relaxed);
+        }
+        let (paused, quitting, rest, has_running) = {
+            let rt = self.runtime.read().unwrap();
+            (
+                rt.config.paused,
+                rt.quitting,
+                rt.config.rest,
+                !rt.running_ui.is_empty(),
+            )
+        };
+        let resting = rest
+            && !self.is_busy_now()
+            && now.saturating_sub(self.last_busy_ms.load(Ordering::Relaxed)) >= REST_QUIET_MS;
+        let want = cfg!(windows) && !quitting && (!paused || has_running) && !resting;
+        let was = self.keep_awake_on.swap(want, Ordering::Relaxed);
+        if want != was {
+            self.platform.set_keep_awake(want);
+            let msg = if want {
+                "接收任务期间本机不会自动睡眠，屏幕仍照常关闭"
+            } else if resting {
+                "已有半小时没有任务，本机恢复系统的自动睡眠"
+            } else {
+                "本机可以照常自动睡眠"
+            };
+            self.note("daumhost", msg);
+        }
+    }
+
+    pub fn start_background_loops(self: &Arc<Self>) {
+        // 1. Sleep-wake detector (5s tick; >30s jump triggers tunnel reconnect)
+        let wake_app = self.clone();
+        tokio::spawn(async move {
+            let mut tick = now_ms();
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let now = now_ms();
+                if now.saturating_sub(tick) > 30_000 {
+                    wake_app.last_busy_ms.store(now, Ordering::Relaxed);
+                    let (paused, quitting) = {
+                        let rt = wake_app.runtime.read().unwrap();
+                        (rt.config.paused, rt.quitting)
+                    };
+                    if !paused && !quitting {
+                        wake_app.note("tunnel", "本机已从睡眠中唤醒，重新连接");
+                        if let Some(ref sup) = *wake_app.tunnel.lock().unwrap() {
+                            sup.reconnect();
+                        }
+                    }
+                }
+                tick = now;
+            }
+        });
+
+        // 2. Keep-awake / REST_QUIET periodic monitor (30s tick)
+        let awake_app = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                awake_app.sync_keep_awake();
+            }
+        });
+
+        // 3. Auto-update scheduler (60s initial + 30 min interval)
+        let upd_app = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(30 * 60));
+            loop {
+                interval.tick().await;
+                let (auto_on, quitting) = {
+                    let rt = upd_app.runtime.read().unwrap();
+                    (rt.config.auto_update, rt.quitting)
+                };
+                if quitting {
+                    break;
+                }
+                if !auto_on || upd_app.is_busy_now() {
+                    continue;
+                }
+                if let Ok(Some(_cand)) = upd_app.check_for_updates().await {
+                    if !upd_app.is_busy_now() {
+                        let _ = upd_app.apply_pending_update().await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn refresh_tray_asking(&self) {
+        let heads: Vec<(String, String)> = [
+            self.manage_approvals.head().map(|p| {
+                let what = match p.action.as_str() {
+                    "browse" => match p.path.as_deref() {
+                        Some(path) if !path.is_empty() => format!("查看文件夹 {path}"),
+                        _ => "查看本机的磁盘列表".to_string(),
+                    },
+                    "add" => format!("添加工作区 {}", p.name.unwrap_or_default()),
+                    "set" => format!("修改工作区 {}", p.name.unwrap_or_default()),
+                    "remove" => format!("移除工作区 {}", p.name.unwrap_or_default()),
+                    other => format!("{other} {}", p.name.unwrap_or_default()),
+                };
+                (p.id, what)
+            }),
+            self.shell_approvals
+                .head()
+                .map(|p| (p.id, format!("执行 Shell 命令：{}", p.command))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        if heads.is_empty() {
+            self.told_ids.lock().unwrap().clear();
+            return;
+        }
+        let mut told = self.told_ids.lock().unwrap();
+        for (id, what) in heads {
+            if told.insert(id.clone()) {
+                let clipped = clip_chars(&what, 120);
+                *self.asking.lock().unwrap() = Some(TrayTell {
+                    key: format!("ask:{id}"),
+                    at: now_ms(),
+                    title: "有请求待审批".into(),
+                    text: format!("服务器请求{clipped}。单击此处打开 daumhost 审批，请在 5 分钟内处理。"),
+                });
+                break;
+            }
+        }
+    }
+
+    pub fn tray_text(&self) -> String {
+        let tunnel = self.tunnel_state();
+        let rt = self.runtime.read().unwrap();
+        let mode = if !rt.running_ui.is_empty() {
+            "busy"
+        } else if tunnel.state == "up" {
+            "idle"
+        } else {
+            tunnel.state.as_str()
+        };
+        let waiting = if !rt.queued_ui.is_empty() {
+            format!("，另有 {} 个任务排队", rt.queued_ui.len())
+        } else {
+            String::new()
+        };
+        let busy_tip = if rt.running_ui.len() == 1 {
+            let one = rt.running_ui.values().next().unwrap();
+            format!("执行中：{}{waiting}", one.what)
+        } else {
+            format!("正在执行 {} 个任务{waiting}", rt.running_ui.len())
+        };
+        let tip_body = match mode {
+            "busy" => busy_tip,
+            "idle" => format!(
+                "空闲，已连接服务器（端口 {}）",
+                tunnel.port.unwrap_or(0)
+            ),
+            "connecting" => "正在连接服务器".into(),
+            "retry" => "无法连接服务器，将自动重试".into(),
+            "auth" => "无法登录服务器，请打开 daumhost 查看".into(),
+            "off" => "已暂停接收任务".into(),
+            "unset" => "尚未配置服务器，请在设置中填写".into(),
+            other => other.into(),
+        };
+        let pause_label = if tunnel.state == "off" {
+            "恢复接收任务"
+        } else {
+            "暂停接收任务"
+        };
+        let ended = rt.jobs_history.front().map(|last| {
+            let (title, text) = if last.ok {
+                (
+                    "任务已完成".to_string(),
+                    format!("{}，耗时 {}，结果已返回服务器。", last.what, fmt_took_zh(last.ms)),
+                )
+            } else {
+                (
+                    "任务失败".to_string(),
+                    format!("{}。详细输出见 daumhost 的「动态」页。", last.what),
+                )
+            };
+            TrayTell {
+                key: format!("{}@{}", last.id, last.started),
+                at: last.started + last.ms as i64,
+                title,
+                text,
+            }
+        });
+        let asking = self.asking.lock().unwrap().clone();
+        let tell = match (asking, ended) {
+            (Some(a), Some(e)) => if a.at > e.at { Some(a) } else { Some(e) },
+            (Some(a), None) => Some(a),
+            (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        let sanitize = |s: &str| {
+            s.split('\n')
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        [
+            mode.to_string(),
+            format!("daumhost · {tip_body}"),
+            pause_label.to_string(),
+            tell.as_ref().map(|t| t.key.clone()).unwrap_or_default(),
+            tell.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
+            tell.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+            if rt.config.autostart { "1" } else { "0" }.into(),
+            if rt.config.shortcut { "1" } else { "0" }.into(),
+            if rt.tray_again { "1" } else { "0" }.into(),
+            if rt.config.clipboard { "1" } else { "0" }.into(),
+            if rt.config.rest { "1" } else { "0" }.into(),
+        ]
+        .iter()
+        .map(|s| sanitize(s))
+        .collect::<Vec<_>>()
+        .join("\n")
     }
 
     pub fn start_tunnel(self: &Arc<Self>, worker_port: u16) {
@@ -292,7 +626,10 @@ impl DaemonApp {
                 match ev {
                     TunnelEvent::StateChanged(_) => app.broadcast_state(),
                     TunnelEvent::Log { kind, text } => app.note(&kind, &text),
-                    TunnelEvent::Up { .. } => app.broadcast_state(),
+                    TunnelEvent::Up { .. } => {
+                        app.broadcast_state();
+                        app.flush_clip_outbox();
+                    }
                 }
             }
         });
@@ -423,6 +760,9 @@ impl DaemonApp {
     }
 
     pub async fn apply_pending_update(&self) -> CoreResult<UpdateApplyOutcome> {
+        if self.is_busy_now() {
+            return Err(CoreError::InvalidInput("当前有任务或待审批请求，暂不安装更新".into()));
+        }
         let candidate = {
             let rt = self.runtime.read().unwrap();
             rt.update.available.clone()
@@ -515,6 +855,7 @@ impl DaemonApp {
                     rt.update.rollback_version = rb;
                     if !res.rolled_back {
                         rt.update.available = None;
+                        rt.tray_again = true;
                     }
                 }
                 self.note("update", &res.message);
@@ -561,6 +902,14 @@ impl DaemonApp {
                 let sample: TelemetrySnapshot = app.platform.sample_telemetry();
                 {
                     let mut rt = app.runtime.write().unwrap();
+                    // First GetSystemTimes / /proc/stat call establishes the baseline delta.
+                    if !rt.telemetry_started {
+                        rt.telemetry_started = true;
+                        if let Some(name) = sample.gpu_name {
+                            rt.machine.gpu_name = Some(name);
+                        }
+                        continue;
+                    }
                     rt.machine.t = now_ms();
                     rt.machine.cpu.push(sample.cpu_pct);
                     if rt.machine.cpu.len() > 60 {
@@ -576,6 +925,9 @@ impl DaemonApp {
                         if list.len() > 60 {
                             list.remove(0);
                         }
+                    }
+                    if let Some(name) = sample.gpu_name {
+                        rt.machine.gpu_name = Some(name);
                     }
                 }
                 app.broadcast_state();
@@ -618,9 +970,19 @@ impl DaemonApp {
     }
 
     pub fn broadcast_state(&self) {
-        if let Ok(json) = serde_json::to_string(&self.ui_state_json()) {
-            let _ = self.sse_tx.send(format!("data: {json}\n\n"));
+        let Some(app) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if self.sse_pending.swap(true, Ordering::AcqRel) {
+            return;
         }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            app.sse_pending.store(false, Ordering::Release);
+            if let Ok(json) = serde_json::to_string(&app.ui_state_json()) {
+                let _ = app.sse_tx.send(format!("data: {json}\n\n"));
+            }
+        });
     }
 
     pub fn tunnel_state(&self) -> TunnelState {
@@ -646,8 +1008,11 @@ impl DaemonApp {
                 .map(|e| e.path())
                 .filter(|p| p.is_dir())
                 .collect();
-            dirs.sort();
-            dirs.reverse();
+            dirs.sort_by(|a, b| {
+                let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                natural_cmp(bn, an)
+            });
             for d in dirs {
                 let name = d
                     .file_name()
@@ -663,17 +1028,34 @@ impl DaemonApp {
                 if files.is_empty() {
                     continue;
                 }
-                let at = meta
-                    .get("at")
-                    .and_then(|v| v.as_i64())
+                let dir_mtime = fs::metadata(&d)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|dur| dur.as_millis() as i64)
                     .unwrap_or_else(now_ms);
+                let at = meta.get("at").and_then(|v| v.as_i64()).unwrap_or(dir_mtime);
                 let ms = meta.get("ms").and_then(|v| v.as_u64());
                 let what = meta
                     .get("preset")
                     .and_then(|p| p.as_str())
                     .map(|p| {
                         let ws = meta.get("workspace").and_then(|w| w.as_str()).unwrap_or("");
-                        format!("{ws}/{p}")
+                        let args_str = meta
+                            .get("args")
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .unwrap_or_default();
+                        if args_str.is_empty() {
+                            format!("{ws}/{p}")
+                        } else {
+                            format!("{ws}/{p} {args_str}")
+                        }
                     })
                     .unwrap_or_else(|| name.clone());
                 groups.push(ShelfGroup {
@@ -730,6 +1112,28 @@ impl DaemonApp {
         } else {
             (0, 0)
         };
+        let exe_at = std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64);
+        let page_mtime = self
+            .web_dist
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|d| fs::metadata(d.join("index.html")).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64);
+        let waiting = if rt.clip_outbox.is_some() && self.tunnel_state().state != "up" {
+            rt.clip_outbox
+                .as_ref()
+                .map(|item| serde_json::json!({ "type": item.kind, "size": item.data.len() }))
+        } else {
+            None
+        };
 
         serde_json::json!({
             "tunnel": self.tunnel_state(),
@@ -742,7 +1146,7 @@ impl DaemonApp {
                 "behind": self.manage_approvals.behind(),
             },
             "jobs": rt.jobs_history,
-            "today": { "done": done, "failed": failed },
+            "today": { "day": today_str, "done": done, "failed": failed },
             "workerError": rt.worker_error,
             "config": rt.config,
             "workspaces": workspaces_view,
@@ -754,7 +1158,7 @@ impl DaemonApp {
                 "behind": self.shell_approvals.behind(),
                 "rules": rt.config.shell.rules,
             },
-            "elevate": { "on": cfg!(windows), "admin": self.admin },
+            "elevate": { "on": self.elevate_enabled(), "admin": self.admin },
             "missing": missing,
             "autostart": rt.config.autostart,
             "shortcut": rt.config.shortcut,
@@ -773,11 +1177,17 @@ impl DaemonApp {
             "shelf": rt.shelf,
             "update": rt.update,
             "updateChannel": rt.config.update_channel.as_str(),
-            "version": { "name": env!("CARGO_PKG_VERSION"), "kind": "rust-daemon" },
+            "version": { "name": env!("CARGO_PKG_VERSION"), "kind": "rust-daemon", "at": exe_at },
             "autoUpdate": rt.config.auto_update,
-            "clipboard": { "on": rt.config.clipboard, "last": null, "going": null, "waiting": null },
+            "clipboard": {
+                "on": rt.config.clipboard,
+                "last": rt.clip_last,
+                "going": rt.clip_going,
+                "waiting": waiting,
+            },
             "theme": rt.config.theme,
             "paths": { "log": self.log_path.to_string_lossy() },
+            "page": page_mtime,
             "boot": self.boot_id,
         })
     }
@@ -945,20 +1355,65 @@ impl ControlService for DaemonApp {
                     let pending_item = new_shell_pending(&validated);
                     let pid = pending_item.id.clone();
                     self.note("shell", &format!("Shell 请求等待审批：{}", validated.command));
+                    self.refresh_tray_asking();
                     self.broadcast_state();
                     let decision = self
                         .shell_approvals
                         .ask(pid, pending_item, cancel.clone())
-                        .await?;
+                        .await;
+                    self.refresh_tray_asking();
                     self.broadcast_state();
+                    let decision = match decision {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let ms = (now_ms() - t0).max(0) as u64;
+                            let what = format!("Shell：{}", validated.command);
+                            self.record_job_finished(id, &what, t0, ms, false, vec![], vec![], &e.to_string());
+                            return Err(e);
+                        }
+                    };
                     match decision.as_deref() {
                         Some("once") | Some("remember") => {
+                            // Re-check policy and re-canonicalize cwd after manual approval
+                            let (enabled_now, yolo_now, resolved_now) = {
+                                let rt = self.runtime.read().unwrap();
+                                (
+                                    rt.config.shell.enabled,
+                                    self.admin && rt.config.shell.enabled && rt.config.shell.yolo,
+                                    resolve_workspaces(&rt.config.workspaces),
+                                )
+                            };
+                            if !enabled_now {
+                                let msg = "Shell was disabled while awaiting approval";
+                                let ms = (now_ms() - t0).max(0) as u64;
+                                self.record_job_finished(id, &format!("Shell：{}", validated.command), t0, ms, false, vec![], vec![], msg);
+                                return Err(CoreError::Denied(msg.into()));
+                            }
+                            let ws_now = chosen_ws
+                                .as_ref()
+                                .and_then(|c| resolved_now.iter().find(|w| w.name == c.name));
+                            let root_now = ws_now.map(|w| PathBuf::from(&w.path));
+                            let rechecked = validate_shell_request(
+                                &command,
+                                cwd.as_deref(),
+                                timeout,
+                                root_now.as_deref(),
+                                yolo_now,
+                            )?;
+                            if !yolo_now && !same_path(&strip_verbatim_prefix(&rechecked.cwd), &strip_verbatim_prefix(&validated.cwd)) {
+                                let msg = "Shell working directory changed while awaiting approval";
+                                let ms = (now_ms() - t0).max(0) as u64;
+                                self.record_job_finished(id, &format!("Shell：{}", validated.command), t0, ms, false, vec![], vec![], msg);
+                                return Err(CoreError::Denied(msg.into()));
+                            }
+                            validated.cwd = rechecked.cwd;
                             approval = Some("manual");
                         }
                         _ => {
-                            return Err(CoreError::Denied(
-                                "Shell approval denied, expired or cancelled".into(),
-                            ));
+                            let msg = "Shell approval denied, expired or cancelled";
+                            let ms = (now_ms() - t0).max(0) as u64;
+                            self.record_job_finished(id, &format!("Shell：{}", validated.command), t0, ms, false, vec![], vec![], msg);
+                            return Err(CoreError::Denied(msg.into()));
                         }
                     }
                 }
@@ -984,6 +1439,7 @@ impl ControlService for DaemonApp {
                         },
                     );
                 }
+                self.sync_keep_awake();
                 self.broadcast_state();
 
                 let summary = RunningJobSummary {
@@ -998,8 +1454,10 @@ impl ControlService for DaemonApp {
                     .scheduler
                     .acquire(id, None, 1, summary, ahead_tx, cancel.clone())
                     .await
-                    .inspect_err(|_| {
+                    .inspect_err(|e| {
                         self.runtime.write().unwrap().queued_ui.remove(&id);
+                        let ms = (now_ms() - t0).max(0) as u64;
+                        self.record_job_finished(id, &what, t0, ms, false, vec![], vec![], &e.to_string());
                         self.broadcast_state();
                     })?;
 
@@ -1018,14 +1476,19 @@ impl ControlService for DaemonApp {
                         },
                     );
                 }
+                self.sync_keep_awake();
                 let _ = events.send(StreamEvent::Started);
-                self.note("shell", &format!("开始执行任务 #{id}：{what} ({})", approval.unwrap_or("manual")));
+                let approval_label = approval.unwrap_or("manual");
+                self.note("shell", &format!("开始执行任务 #{id}：{what} ({approval_label})"));
+                self.say(
+                    "out",
+                    &format!("> [{}] {} ({approval_label})", validated.cwd.display(), validated.command),
+                    Some(id),
+                );
 
                 let env = chosen_ws.map(|w| w.env).unwrap_or_default();
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-                let log_drain = tokio::spawn(async move {
-                    while out_rx.recv().await.is_some() {}
-                });
+                let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+                let log_drain = self.spawn_output_pump(id, out_rx);
 
                 let res = self
                     .platform
@@ -1042,6 +1505,7 @@ impl ControlService for DaemonApp {
 
                 let ms = (now_ms() - t0).max(0) as u64;
                 self.record_job_finished(id, &what, t0, ms, res.ok, vec![], vec![], &res.log);
+                self.sync_keep_awake();
                 Ok(JobReply {
                     ok: res.ok,
                     code: res.code,
@@ -1094,7 +1558,19 @@ impl ControlService for DaemonApp {
                     Ok((w, p, argv, env))
                 };
 
-                let (w_initial, _, _, _) = prepare()?;
+                let (w_initial, _, _, _) = match prepare() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let what = if args.is_empty() {
+                            format!("{workspace}/{preset}")
+                        } else {
+                            format!("{workspace}/{preset} {}", args.join(" "))
+                        };
+                        let ms = (now_ms() - t0).max(0) as u64;
+                        self.record_job_finished(id, &what, t0, ms, false, vec![], vec![], &e.to_string());
+                        return Err(e);
+                    }
+                };
                 let lane_room = w_initial.spec.parallel.unwrap_or(1);
                 let what = if args.is_empty() {
                     format!("{workspace}/{preset}")
@@ -1122,6 +1598,7 @@ impl ControlService for DaemonApp {
                         },
                     );
                 }
+                self.sync_keep_awake();
                 self.broadcast_state();
 
                 let summary = RunningJobSummary {
@@ -1136,12 +1613,19 @@ impl ControlService for DaemonApp {
                     .scheduler
                     .acquire(id, Some(workspace.clone()), lane_room, summary, ahead_tx, cancel.clone())
                     .await
-                    .inspect_err(|_| {
+                    .inspect_err(|e| {
                         self.runtime.write().unwrap().queued_ui.remove(&id);
+                        let ms = (now_ms() - t0).max(0) as u64;
+                        self.record_job_finished(id, &what, t0, ms, false, vec![], vec![], &e.to_string());
                         self.broadcast_state();
                     })?;
 
-                let (w, p, argv, env) = prepare()?;
+                let (w, p, mut argv, env) = prepare()?;
+                if argv.first().map(|s| s.as_str()) == Some("node") {
+                    if let Some(bundled) = self.resolve_bundled_node() {
+                        argv[0] = bundled;
+                    }
+                }
                 let _ = fs::remove_dir_all(&job_dir);
                 fs::create_dir_all(&job_dir)?;
                 for (rel, b64) in &files {
@@ -1170,21 +1654,18 @@ impl ControlService for DaemonApp {
                         },
                     );
                 }
+                self.sync_keep_awake();
                 let _ = events.send(StreamEvent::Started);
                 self.note("job", &format!("开始执行任务 #{id}：{what}"));
+                self.say("out", &format!("> {}", argv.join(" ")), Some(id));
 
                 let cwd = PathBuf::from(fill_vars(
                     p.cwd.as_deref().unwrap_or("{workspace}"),
                     &job_dir_str,
                     &w.path,
                 ));
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-                let progress_re = Regex::new(r"\b(?:progress|frame)\s+(\d+)/(\d+)").unwrap();
-                let log_task = tokio::spawn(async move {
-                    while let Some(chunk) = out_rx.recv().await {
-                        let _ = progress_re.captures(&chunk);
-                    }
-                });
+                let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+                let log_task = self.spawn_output_pump(id, out_rx);
 
                 let res = self
                     .platform
@@ -1244,6 +1725,7 @@ impl ControlService for DaemonApp {
                 let ms = (now_ms() - t0).max(0) as u64;
                 let file_names: Vec<String> = made.keys().cloned().collect();
                 self.record_job_finished(id, &what, t0, ms, ok, file_names, kept_paths, &log);
+                self.sync_keep_awake();
 
                 let files_b64 = made
                     .into_iter()
@@ -1288,8 +1770,10 @@ impl ControlService for DaemonApp {
             );
             let pid = item.id.clone();
             self.note("daumhost", &format!("服务器请求变更工作区 {}，等待本机审批", req.name));
+            self.refresh_tray_asking();
             self.broadcast_state();
             let decision = self.manage_approvals.ask(pid, item, cancel).await?;
+            self.refresh_tray_asking();
             self.broadcast_state();
             if decision.as_deref() != Some("allow") {
                 return Err(CoreError::Denied(
@@ -1377,8 +1861,10 @@ impl ControlService for DaemonApp {
             );
             let pid = item.id.clone();
             self.note("daumhost", "服务器请求查看文件夹，等待本机审批");
+            self.refresh_tray_asking();
             self.broadcast_state();
             let decision = self.manage_approvals.ask(pid, item, cancel).await?;
+            self.refresh_tray_asking();
             self.broadcast_state();
             if decision.as_deref() != Some("allow") {
                 return Err(CoreError::Denied("the owner denied folder browse".into()));
@@ -1404,13 +1890,45 @@ impl ControlService for DaemonApp {
                 if text.is_empty() || text.len() > MAX_CLIP_BYTES {
                     return Err(CoreError::InvalidInput("clipboard text empty or over 20 MB".into()));
                 }
-                self.platform.set_clipboard_text(&text).await?;
-                Ok(ClipSetReply {
-                    ok: true,
-                    kind: Some("text".into()),
-                    size: Some(text.len()),
-                    error: None,
-                })
+                let size = text.len();
+                let res = self.platform.set_clipboard_text(&text).await;
+                let mut rt = self.runtime.write().unwrap();
+                match res {
+                    Ok(()) => {
+                        rt.clip_have = Some(clip_digest("text", text.as_bytes()));
+                        rt.clip_last = Some(ClipLast {
+                            way: "down".into(),
+                            kind: "text".into(),
+                            size,
+                            at: now_ms(),
+                            ok: true,
+                            why: None,
+                            again: None,
+                        });
+                        drop(rt);
+                        self.note("daumhost", &format!("已收到服务器剪贴板文字（{}）", fmt_bytes_zh(size)));
+                        Ok(ClipSetReply {
+                            ok: true,
+                            kind: Some("text".into()),
+                            size: Some(size),
+                            error: None,
+                        })
+                    }
+                    Err(e) => {
+                        rt.clip_last = Some(ClipLast {
+                            way: "down".into(),
+                            kind: "text".into(),
+                            size,
+                            at: now_ms(),
+                            ok: false,
+                            why: Some(e.to_string()),
+                            again: None,
+                        });
+                        drop(rt);
+                        self.broadcast_state();
+                        Err(e)
+                    }
+                }
             }
             ClipSetRequest::Image { data } => {
                 let bytes = base64::engine::general_purpose::STANDARD
@@ -1419,13 +1937,45 @@ impl ControlService for DaemonApp {
                 if bytes.is_empty() || bytes.len() > MAX_CLIP_BYTES {
                     return Err(CoreError::InvalidInput("clipboard image empty or over 20 MB".into()));
                 }
-                self.platform.set_clipboard_image(&bytes).await?;
-                Ok(ClipSetReply {
-                    ok: true,
-                    kind: Some("image".into()),
-                    size: Some(bytes.len()),
-                    error: None,
-                })
+                let size = bytes.len();
+                let res = self.platform.set_clipboard_image(&bytes).await;
+                let mut rt = self.runtime.write().unwrap();
+                match res {
+                    Ok(()) => {
+                        rt.clip_have = Some(clip_digest("image", &bytes));
+                        rt.clip_last = Some(ClipLast {
+                            way: "down".into(),
+                            kind: "image".into(),
+                            size,
+                            at: now_ms(),
+                            ok: true,
+                            why: None,
+                            again: None,
+                        });
+                        drop(rt);
+                        self.note("daumhost", &format!("已收到服务器剪贴板图片（{}）", fmt_bytes_zh(size)));
+                        Ok(ClipSetReply {
+                            ok: true,
+                            kind: Some("image".into()),
+                            size: Some(size),
+                            error: None,
+                        })
+                    }
+                    Err(e) => {
+                        rt.clip_last = Some(ClipLast {
+                            way: "down".into(),
+                            kind: "image".into(),
+                            size,
+                            at: now_ms(),
+                            ok: false,
+                            why: Some(e.to_string()),
+                            again: None,
+                        });
+                        drop(rt);
+                        self.broadcast_state();
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -1465,10 +2015,22 @@ impl ControlService for DaemonApp {
                         "someone used the device {idle} s ago: it stays up"
                     )));
                 }
-                let platform = self.platform.clone();
+                let app_weak = self.self_ref.get().cloned();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(HIBERNATE_DELAY_SECS)).await;
-                    let _ = platform.hibernate().await;
+                    if let Some(app) = app_weak.and_then(|w| w.upgrade()) {
+                        let (paused, quitting) = {
+                            let rt = app.runtime.read().unwrap();
+                            (rt.config.paused, rt.quitting)
+                        };
+                        if app.is_busy_now() || paused || quitting {
+                            app.note("daumhost", "有新任务或已暂停，取消休眠");
+                            return;
+                        }
+                        if let Err(e) = app.platform.hibernate().await {
+                            app.note("daumhost", &format!("无法休眠：{e}"));
+                        }
+                    }
                 });
                 self.note("daumhost", "服务器的任务已完成，本机即将休眠");
                 Ok(PowerReply {
@@ -1549,12 +2111,17 @@ impl DaemonApp {
     pub fn adopt_new_workspaces(&self, list: &mut [WorkspaceEntry]) {
         let (known_paths, fallback) = {
             let rt = self.runtime.read().unwrap();
-            let set: std::collections::HashSet<String> =
-                rt.config.workspaces.iter().map(|w| w.path.clone()).collect();
-            (set, rt.config.env.clone())
+            let paths: Vec<PathBuf> = rt
+                .config
+                .workspaces
+                .iter()
+                .map(|w| PathBuf::from(&w.path))
+                .collect();
+            (paths, rt.config.env.clone())
         };
         for w in list.iter_mut() {
-            if !known_paths.contains(&w.path) {
+            let wp = Path::new(&w.path);
+            if !known_paths.iter().any(|p| same_path(p, wp)) {
                 let taken = adopt_legacy_env(w, &fallback);
                 if !taken.is_empty() {
                     self.note(
@@ -1564,6 +2131,271 @@ impl DaemonApp {
                 }
             }
         }
+    }
+
+    pub fn spawn_output_pump(
+        &self,
+        job_id: u64,
+        mut out_rx: mpsc::UnboundedReceiver<String>,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = self.self_ref.get().cloned();
+        let progress_re = Regex::new(r"\b(?:progress|frame)\s+(\d+)/(\d+)").unwrap();
+        tokio::spawn(async move {
+            let mut carry = String::new();
+            while let Some(chunk) = out_rx.recv().await {
+                let Some(app) = weak.as_ref().and_then(Weak::upgrade) else {
+                    break;
+                };
+                if let Some(cap) = progress_re.captures_iter(&chunk).last() {
+                    if let (Ok(n), Ok(total)) = (cap[1].parse::<u64>(), cap[2].parse::<u64>()) {
+                        let mut rt = app.runtime.write().unwrap();
+                        if let Some(job) = rt.running_ui.get_mut(&job_id) {
+                            job.n = n;
+                            job.total = Some(total);
+                        }
+                        drop(rt);
+                        app.broadcast_state();
+                    }
+                }
+                carry.push_str(&chunk);
+                while let Some(pos) = carry.find(['\n', '\r']) {
+                    let line = carry[..pos].to_string();
+                    carry.drain(..=pos);
+                    if !line.trim().is_empty() {
+                        app.say("out", &line, Some(job_id));
+                    }
+                }
+            }
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                if !carry.trim().is_empty() {
+                    app.say("out", carry.trim_end(), Some(job_id));
+                }
+            }
+        })
+    }
+
+    pub fn resolve_bundled_node(&self) -> Option<String> {
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let candidates = [
+            self.root_dir.join("node").join(name),
+            self.root_dir.join("resources").join("node").join(name),
+        ];
+        candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string())
+    }
+
+    pub fn clip_in(self: &Arc<Self>, kind: &str, data: Vec<u8>) {
+        if data.is_empty() || data.len() > MAX_CLIP_BYTES {
+            return;
+        }
+        let digest = clip_digest(kind, &data);
+        let seq = {
+            let mut rt = self.runtime.write().unwrap();
+            if rt.clip_have.as_deref() == Some(digest.as_str())
+                || rt
+                    .clip_outbox
+                    .as_ref()
+                    .map(|x| x.digest.as_str())
+                    == Some(digest.as_str())
+            {
+                return;
+            }
+            rt.clip_seq = rt.clip_seq.wrapping_add(1);
+            rt.clip_outbox = Some(ClipOutboxItem {
+                kind: kind.to_string(),
+                data,
+                digest,
+                tries: 0,
+            });
+            rt.clip_seq
+        };
+        self.broadcast_state();
+        let app = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(CLIP_DEBOUNCE_MS)).await;
+            if app.runtime.read().unwrap().clip_seq == seq {
+                app.flush_clip_outbox();
+            }
+        });
+    }
+
+    pub fn flush_clip_outbox(&self) {
+        let Some(app) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let (item, ssh) = {
+            let mut rt = self.runtime.write().unwrap();
+            if rt.clip_sending || !rt.config.clipboard || rt.config.ssh.target.trim().is_empty() {
+                return;
+            }
+            if self.tunnel_state().state != "up" {
+                return;
+            }
+            let Some(item) = rt.clip_outbox.take() else {
+                return;
+            };
+            rt.clip_sending = true;
+            rt.clip_going = Some(ClipGoing {
+                way: "up".into(),
+                kind: item.kind.clone(),
+                size: item.data.len(),
+                sent: 0,
+                at: now_ms(),
+            });
+            (item, rt.config.ssh.clone())
+        };
+        self.broadcast_state();
+
+        tokio::spawn(async move {
+            let ext = if item.kind == "image" { "png" } else { "txt" };
+            let remote_cmd = format!(
+                "exec sh -c 'd=\"$HOME/.daumhost/clipboard\"; mkdir -p \"$d/history\" && f=\"$d/history/$(date +%Y%m%d-%H%M%S)-$$.{ext}\" && cat > \"$f.part\" && mv \"$f.part\" \"$f\" && rm -f \"$d\"/latest.* && cp \"$f\" \"$d/latest.{ext}\" && ls -1 \"$d/history\" | sort -r | tail -n +51 | while read -r x; do rm -f \"$d/history/$x\"; done'"
+            );
+            let mut cmd = tokio::process::Command::new("ssh");
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            cmd.args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+            ]);
+            if !ssh.port.trim().is_empty() {
+                cmd.args(["-p", ssh.port.trim()]);
+            }
+            if !ssh.via.trim().is_empty() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let exe_str = exe.display().to_string().replace('\\', "/");
+                    cmd.args(["-o", &format!("ProxyCommand=\"{exe_str}\" via {}", ssh.via.trim())]);
+                }
+            }
+            cmd.arg(ssh.target.trim())
+                .arg(remote_cmd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            let send_res: Result<(), String> = match cmd.spawn() {
+                Ok(mut child) => {
+                    let mut stdin = child.stdin.take();
+                    let stderr = child.stderr.take();
+                    let err_task = tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        if let Some(mut e) = stderr {
+                            let _ = e.read_to_end(&mut buf).await;
+                        }
+                        if buf.len() > 2000 {
+                            buf.drain(..buf.len() - 2000);
+                        }
+                        String::from_utf8_lossy(&buf).trim().to_string()
+                    });
+                    let mut write_err = None;
+                    if let Some(ref mut si) = stdin {
+                        let mut off = 0usize;
+                        while off < item.data.len() {
+                            let end = (off + 64 * 1024).min(item.data.len());
+                            if let Err(e) = si.write_all(&item.data[off..end]).await {
+                                write_err = Some(e.to_string());
+                                break;
+                            }
+                            off = end;
+                            if let Some(ref mut going) = app.runtime.write().unwrap().clip_going {
+                                going.sent = off;
+                            }
+                            app.broadcast_state();
+                        }
+                        let _ = si.shutdown().await;
+                    }
+                    drop(stdin);
+                    let wait_res = tokio::time::timeout(Duration::from_secs(120), child.wait()).await;
+                    let err_txt = err_task.await.unwrap_or_default();
+                    match wait_res {
+                        Ok(Ok(st)) if st.success() && write_err.is_none() => Ok(()),
+                        Ok(Ok(st)) => Err(if !err_txt.is_empty() {
+                            err_txt
+                        } else if let Some(w) = write_err {
+                            w
+                        } else {
+                            format!("ssh exited with {:?}", st.code())
+                        }),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            Err("clipboard upload timed out".into())
+                        }
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+
+            let kind_zh = if item.kind == "image" { "图片" } else { "文字" };
+            let mut should_retry = false;
+            {
+                let mut rt = app.runtime.write().unwrap();
+                rt.clip_sending = false;
+                rt.clip_going = None;
+                match send_res {
+                    Ok(()) => {
+                        rt.clip_have = Some(item.digest.clone());
+                        rt.clip_last = Some(ClipLast {
+                            way: "up".into(),
+                            kind: item.kind.clone(),
+                            size: item.data.len(),
+                            at: now_ms(),
+                            ok: true,
+                            why: None,
+                            again: None,
+                        });
+                    }
+                    Err(why) => {
+                        let next_tries = item.tries + 1;
+                        let again = next_tries < CLIP_MAX_TRIES && rt.clip_outbox.is_none();
+                        rt.clip_last = Some(ClipLast {
+                            way: "up".into(),
+                            kind: item.kind.clone(),
+                            size: item.data.len(),
+                            at: now_ms(),
+                            ok: false,
+                            why: Some(why.clone()),
+                            again: Some(again),
+                        });
+                        if again {
+                            rt.clip_outbox = Some(ClipOutboxItem {
+                                kind: item.kind.clone(),
+                                data: item.data.clone(),
+                                digest: item.digest.clone(),
+                                tries: next_tries,
+                            });
+                            should_retry = true;
+                        }
+                        drop(rt);
+                        app.note(
+                            "daumhost",
+                            &format!(
+                                "剪贴板{kind_zh}（{}）同步到服务器失败：{why}{}",
+                                fmt_bytes_zh(item.data.len()),
+                                if again { "，15 秒后重试" } else { "" }
+                            ),
+                        );
+                        if should_retry {
+                            let app2 = app.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(CLIP_RETRY_SECS)).await;
+                                app2.flush_clip_outbox();
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+            app.note(
+                "daumhost",
+                &format!("已同步剪贴板{kind_zh}到服务器（{}）", fmt_bytes_zh(item.data.len())),
+            );
+        });
     }
 
     pub fn add_shell_rule(&self, rule: ShellRule) {
@@ -1581,7 +2413,61 @@ fn hostname_fallback() -> String {
         .unwrap_or_else(|_| "daumhost-device".into())
 }
 
-fn is_media_ext(path: &Path) -> Option<&'static str> {
+fn clip_digest(kind: &str, data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn fmt_took_zh(ms: u64) -> String {
+    if ms < 10_000 {
+        format!("{:.1} 秒", ms as f64 / 1000.0)
+    } else if ms < 60_000 {
+        format!("{} 秒", (ms + 500) / 1000)
+    } else {
+        let s = (ms + 500) / 1000;
+        format!("{} 分 {} 秒", s / 60, s % 60)
+    }
+}
+
+fn fmt_bytes_zh(n: usize) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn encode_url_path(rel: &str) -> String {
+    rel.split('/')
+        .map(|seg| {
+            let mut out = String::with_capacity(seg.len());
+            for b in seg.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn is_media_ext(path: &Path) -> Option<&'static str> {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -1603,7 +2489,11 @@ fn collect_shelf_files(keep_root: &Path, group_dir: &Path, dir: &Path, out: &mut
         return;
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
+    paths.sort_by(|a, b| {
+        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        natural_cmp(an, bn)
+    });
     for p in paths {
         if p.is_dir() {
             collect_shelf_files(keep_root, group_dir, &p, out);
@@ -1621,7 +2511,7 @@ fn collect_shelf_files(keep_root: &Path, group_dir: &Path, dir: &Path, out: &mut
                 .unwrap_or(&p)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let url = is_media_ext(&p).map(|_| format!("/files/{rel_keep}"));
+            let url = is_media_ext(&p).map(|_| format!("/files/{}", encode_url_path(&rel_keep)));
             out.push(ShelfFile {
                 url,
                 path: p.to_string_lossy().to_string(),
