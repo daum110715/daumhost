@@ -135,6 +135,8 @@ try {
   page.on('pageerror', (e) => consoleErrors.push(e.message));
 
   await page.goto(`http://127.0.0.1:${uiPort}/`, { waitUntil: 'networkidle' });
+  await page.locator('button[data-page="home"]').waitFor({ state: 'visible', timeout: 10_000 });
+  await page.locator('button[data-page="home"]').click();
   await page.locator('#state-word').waitFor({ state: 'visible', timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '01-overview.png'), fullPage: true });
   log('Captured 01-overview.png');
