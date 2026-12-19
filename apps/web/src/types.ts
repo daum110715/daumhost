@@ -82,7 +82,6 @@ export interface AppConfig {
   theme: ThemeName;
   autostart: boolean;
   shortcut: boolean;
-  auto_update?: boolean;
   autoUpdate?: boolean;
   updateChannel?: 'stable' | 'preview';
   rest: boolean;
@@ -91,8 +90,11 @@ export interface AppConfig {
 export interface TunnelState {
   state: string;
   since?: number | null;
+  message?: string | null;
   error?: string | null;
   port?: number | null;
+  retryAt?: number | null;
+  wait?: number | null;
   via?: boolean;
 }
 
@@ -128,7 +130,7 @@ export interface PendingShellApproval {
   command: string;
   cwd: string;
   workspace?: string | null;
-  reason?: string | null;
+  timeout: number;
   at: number;
 }
 
@@ -137,14 +139,19 @@ export interface PendingManageApproval {
   action: string;
   name?: string | null;
   path?: string | null;
+  lines?: string[];
+  presets?: string[];
   at: number;
 }
 
 export interface EnvFieldSpec {
   key: string;
   label?: string | null;
-  secret?: boolean;
-  optional?: boolean;
+  required?: boolean;
+  placeholder?: string | null;
+  hint?: string | null;
+  type?: string | null;
+  default?: string | null;
 }
 
 export interface WorkspaceView {
@@ -206,6 +213,7 @@ export interface FeedLine {
   kind: string;
   text: string;
   job?: number;
+  live?: boolean;
 }
 
 export interface DaemonUiState {
@@ -247,10 +255,11 @@ export interface DaemonUiState {
   shelf: ShelfGroup[];
   update: UpdateRuntimeState;
   updateChannel?: 'stable' | 'preview';
-  version: { name: string; kind: string };
+  version: { name: string; kind: string; at?: number | null };
   autoUpdate: boolean;
   clipboard: { on: boolean; last: unknown; going: unknown; waiting: unknown };
   theme: ThemeName;
   paths: { log: string };
+  page?: string;
   boot: string;
 }

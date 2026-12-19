@@ -62,9 +62,17 @@ async fn main() {
         .or_else(|| env_path("DAUMHOST_WEB_DIST"))
         .unwrap_or_else(|| resolve_default_web_dist(&exe_dir, &cwd));
 
+    // Rotate daumhost.log if > 1 MB and install a panic hook writing crashes to the log file.
+    let _ = std::fs::create_dir_all(&data_dir);
+    let log_path = data_dir.join("daumhost.log");
+    rotate_log_if_large(&log_path, 1_048_576);
+    install_panic_log_hook(log_path.clone());
+    daumhost_core::update::clear_old_backups(&root_dir);
+
     let platform = Arc::new(NativePlatform::new());
     maybe_migrate_legacy_config(&data_dir);
     let app = DaemonApp::new(root_dir, data_dir, platform);
+    app.set_web_dist(web_dist.clone());
 
     if worker_only {
         tracing::info!("daumhostd worker listening on 127.0.0.1:{worker_port}");
@@ -78,6 +86,7 @@ async fn main() {
     app.start_telemetry_loop();
     app.start_tunnel(worker_port);
     app.start_relay(worker_port);
+    app.start_background_loops();
     app.note(
         "daumhost",
         &format!("daumhostd 已启动，任务服务 127.0.0.1:{worker_port}，窗口地址 http://127.0.0.1:{ui_port}"),
@@ -86,8 +95,23 @@ async fn main() {
     let worker_app = app.clone();
     let worker_sessions = app.sessions.clone();
     let worker_task = tokio::spawn(async move {
-        if let Err(e) = serve_local_http(worker_port, worker_app, worker_sessions).await {
-            tracing::error!("worker HTTP server exited: {e}");
+        loop {
+            match serve_local_http(worker_port, worker_app.clone(), worker_sessions.clone()).await {
+                Ok(()) => break,
+                Err(e) => {
+                    let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                        format!("端口 {worker_port} 已被占用，可能另有一个 daumhostd 正在运行")
+                    } else {
+                        e.to_string()
+                    };
+                    worker_app.set_worker_error(Some(msg.clone()));
+                    worker_app.note(
+                        "daumhost",
+                        &format!("任务服务无法启动：{msg}。10 秒后重试"),
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }
+            }
         }
     });
 
@@ -160,10 +184,58 @@ fn resolve_default_data_dir(cwd: &std::path::Path) -> PathBuf {
     cwd.join(".tools/remote")
 }
 
+fn rotate_log_if_large(log_path: &std::path::Path, max_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let backup = log_path.with_file_name("daumhost.old.log");
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(log_path, &backup);
+}
+
+fn install_panic_log_hook(log_path: PathBuf) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(f, "{}  PANIC: {info}", chrono::Local::now().to_rfc3339());
+        }
+        prev(info);
+    }));
+}
+
+fn copy_dir_recursive_missing(src: &std::path::Path, dst: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive_missing(&from, &to);
+        } else if from.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
 fn maybe_migrate_legacy_config(data_dir: &std::path::Path) {
     let target = data_dir.join("config.json");
+    let mut existing_device_id: Option<String> = None;
     if target.exists() {
-        return;
+        let existing = daumhost_core::config::AppConfig::load(&target);
+        if !existing.ssh.target.trim().is_empty() || !existing.workspaces.is_empty() {
+            return;
+        }
+        existing_device_id = existing.device_id;
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
@@ -191,9 +263,32 @@ fn maybe_migrate_legacy_config(data_dir: &std::path::Path) {
     }
     for src in candidates {
         if src.exists() {
+            let mut migrated = daumhost_core::config::AppConfig::load(&src);
+            if migrated.ssh.target.trim().is_empty() && migrated.workspaces.is_empty() {
+                continue;
+            }
+            if migrated.device_id.is_none() {
+                migrated.device_id = existing_device_id.clone();
+            }
             let _ = std::fs::create_dir_all(data_dir);
-            match std::fs::copy(&src, &target) {
+            match migrated.save(&target) {
                 Ok(_) => {
+                    if let Some(src_dir) = src.parent() {
+                        let legacy_out = src_dir.join("out");
+                        if legacy_out.is_dir() && !data_dir.join("out").exists() {
+                            copy_dir_recursive_missing(&legacy_out, &data_dir.join("out"));
+                        }
+                        let legacy_log = src_dir.join("daumhost.log");
+                        let dst_log = data_dir.join("daumhost.log");
+                        if legacy_log.is_file() && !dst_log.exists() {
+                            let _ = std::fs::copy(&legacy_log, &dst_log);
+                        }
+                        let legacy_no_elev = src_dir.join("no-elevate");
+                        let dst_no_elev = data_dir.join("no-elevate");
+                        if legacy_no_elev.is_file() && !dst_no_elev.exists() {
+                            let _ = std::fs::copy(&legacy_no_elev, &dst_no_elev);
+                        }
+                    }
                     tracing::info!(
                         "migrated legacy v0.8.x config from {} to {}",
                         src.display(),

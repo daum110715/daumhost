@@ -108,6 +108,10 @@ func HandleXclip(args []string) (bool, []byte, int) {
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			files = append(files, args[i+1:]...)
+			break
+		}
 		if strings.HasPrefix(arg, "-") {
 			trimmed := strings.TrimLeft(arg, "-")
 			var matched string

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { formatStamp, isReducedMotion } from '../anim';
+import { isReducedMotion } from '../anim';
+import { formatStamp } from '../host';
 import type { FeedLine } from '../types';
 
 type FeedFilter = 'all' | 'job' | 'tunnel';
@@ -15,39 +16,72 @@ const TAGS: Record<string, string> = {
   tunnel: '连接',
   daumhost: 'daumhost',
   shell: 'Shell',
-  relay: 'Relay'
+  relay: 'Relay',
+  update: '更新'
 };
 
 interface FeedViewProps {
   lines: FeedLine[];
+  feedSeq: number;
+  active: boolean;
 }
 
-export function FeedView({ lines }: FeedViewProps) {
+export function FeedView({ lines, feedSeq, active }: FeedViewProps) {
   const [filter, setFilter] = useState<FeedFilter>('all');
   const [stickBottom, setStickBottom] = useState(true);
   const chipsRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<HTMLDivElement>(null);
   const [knobStyle, setKnobStyle] = useState<React.CSSProperties>({});
+  const knobFirstRef = useRef(true);
+  const mountedRef = useRef(false);
 
-  useLayoutEffect(() => {
+  const placeKnob = () => {
     const wrap = chipsRef.current;
     if (!wrap) return;
-    const active = wrap.querySelector<HTMLButtonElement>(`button[data-filter="${filter}"]`);
-    if (!active) return;
-    setKnobStyle({
-      width: `${active.offsetWidth}px`,
-      transform: `translateX(${active.offsetLeft}px)`
-    });
-  }, [filter]);
+    const btn = wrap.querySelector<HTMLButtonElement>(`button[data-filter="${filter}"]`);
+    if (!btn || !btn.offsetWidth) return;
+    if (knobFirstRef.current) {
+      knobFirstRef.current = false;
+      setKnobStyle({
+        width: `${btn.offsetWidth}px`,
+        transform: `translateX(${btn.offsetLeft}px)`,
+        transition: 'none'
+      });
+      requestAnimationFrame(() => {
+        setKnobStyle((s) => ({ ...s, transition: '' }));
+      });
+    } else {
+      setKnobStyle({
+        width: `${btn.offsetWidth}px`,
+        transform: `translateX(${btn.offsetLeft}px)`
+      });
+    }
+  };
+
+  useLayoutEffect(() => {
+    if (active) placeKnob();
+  }, [filter, active]);
+
+  useEffect(() => {
+    window.addEventListener('resize', placeKnob);
+    return () => window.removeEventListener('resize', placeKnob);
+  }, [filter, active]);
 
   const allowed = KINDS[filter];
   const filtered = allowed ? lines.filter((l) => allowed.includes(l.kind)) : lines;
 
   useEffect(() => {
     const el = termRef.current;
-    if (!el || !stickBottom) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: isReducedMotion() ? 'auto' : 'smooth' });
-  }, [filtered.length, stickBottom]);
+    if (!el || !active) return;
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (stickBottom) {
+      el.scrollTo({ top: el.scrollHeight, behavior: isReducedMotion() ? 'auto' : 'smooth' });
+    }
+  }, [feedSeq, filter, active, stickBottom]);
 
   const onScroll = () => {
     const el = termRef.current;
@@ -64,7 +98,7 @@ export function FeedView({ lines }: FeedViewProps) {
       </div>
       <div className="bar">
         <div className="chips" id="chips" ref={chipsRef}>
-          <i className="knob" id="knob" style={knobStyle} />
+          <i className="knob" id="knob" aria-hidden="true" style={knobStyle} />
           {(
             [
               ['all', '全部'],
@@ -77,7 +111,10 @@ export function FeedView({ lines }: FeedViewProps) {
               type="button"
               data-filter={id}
               aria-pressed={filter === id}
-              onClick={() => setFilter(id)}
+              onClick={() => {
+                setFilter(id);
+                setStickBottom(true);
+              }}
             >
               {label}
             </button>
@@ -103,7 +140,7 @@ export function FeedView({ lines }: FeedViewProps) {
           return (
             <div
               key={item.n}
-              className={`ln k-${item.kind}${raw ? ' raw' : ''}${raw && item.job ? ' of-job' : ''}`}
+              className={`ln k-${item.kind}${raw ? ' raw' : ''}${raw && item.job ? ' of-job' : ''}${item.live ? ' new' : ''}`}
             >
               <time>{raw ? '' : formatStamp(item.t)}</time>
               <i>{raw && item.job ? `#${item.job}` : (TAGS[item.kind] ?? '')}</i>

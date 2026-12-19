@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { isReducedMotion, OUT, ticked } from '../anim';
 import { postAction } from '../api';
 import type { ShelfFile } from '../types';
@@ -43,44 +43,110 @@ function fly(node: HTMLElement, from: DOMRect | null, back = false): boolean {
 export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: LightboxProps) {
   const open = items.length > 0 && index >= 0 && index < items.length;
   const item = open ? items[index] : null;
-  const [visible, setVisible] = useState(false);
-  const [closing, setClosing] = useState(false);
-  const mediaRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
-  const prevIdxRef = useRef<number>(-1);
-  const fromUsedRef = useRef<boolean>(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const atRef = useRef<number>(-1);
+  const openSeqRef = useRef(0);
 
   useEffect(() => {
-    if (open) {
-      setClosing(false);
-      requestAnimationFrame(() => setVisible(true));
-      fromUsedRef.current = false;
-    } else {
-      setVisible(false);
-      prevIdxRef.current = -1;
+    const box = boxRef.current;
+    const stage = stageRef.current;
+    if (!box || !stage) return;
+
+    if (!open || !item || !item.url) {
+      atRef.current = -1;
+      return;
     }
-  }, [open]);
+
+    const side = box.hidden ? 0 : Math.sign(index - atRef.current);
+    atRef.current = index;
+    const media = document.createElement(VIDEO_RE.test(item.name) ? 'video' : 'img');
+    media.src = item.url;
+    if (media instanceof HTMLVideoElement) {
+      media.controls = true;
+      media.autoplay = true;
+      media.loop = true;
+    }
+    const useFrom = box.hidden ? fromRect : null;
+    media.addEventListener(
+      media instanceof HTMLVideoElement ? 'loadeddata' : 'load',
+      () => {
+        requestAnimationFrame(() => {
+          if (useFrom) media.style.transition = 'none';
+          media.classList.add('in');
+          if (useFrom) fly(media, useFrom);
+          else if (side && !isReducedMotion()) {
+            media.animate(
+              [
+                { opacity: 0, translate: `${side * 56}px 0` },
+                { opacity: 1, translate: '0 0' }
+              ],
+              { duration: 460, easing: OUT }
+            );
+          }
+        });
+      },
+      { once: true }
+    );
+
+    const shown = stage.lastElementChild as HTMLElement | null;
+    if (shown && side && !isReducedMotion()) {
+      const anim = shown.animate(
+        [
+          { opacity: 1, translate: '0 0' },
+          { opacity: 0, translate: `${-side * 56}px 0` }
+        ],
+        { duration: 320, easing: OUT, fill: 'forwards' }
+      );
+      anim.onfinish = () => shown.remove();
+      stage.appendChild(media);
+    } else {
+      stage.replaceChildren(media);
+    }
+
+    if (box.hidden) {
+      openSeqRef.current++;
+      box.hidden = false;
+      requestAnimationFrame(() => box.classList.add('on'));
+    }
+  }, [open, index, item?.path]);
 
   const handleClose = () => {
-    if (closing) return;
-    setClosing(true);
-    setVisible(false);
-    const media = mediaRef.current;
-    if (media && item) {
-      const tile = document.querySelector<HTMLElement>(`.tile[data-path="${CSS.escape(item.path)}"]`);
-      const r = tile?.getBoundingClientRect() ?? null;
-      const seen = r && r.bottom > 0 && r.top < window.innerHeight;
-      if (!(seen && fly(media, r, true)) && !isReducedMotion()) {
-        media.animate(
-          [{ opacity: 1 }, { opacity: 0, transform: 'scale(0.97)' }],
-          { duration: 260, easing: OUT, fill: 'forwards' }
-        );
-      }
+    const box = boxRef.current;
+    const stage = stageRef.current;
+    if (!box || !stage) return;
+    const seq = openSeqRef.current;
+    box.classList.remove('on');
+    box.querySelector('video')?.pause();
+    const media = stage.lastElementChild as HTMLElement | null;
+    const curItem = items[atRef.current];
+    const tile = curItem
+      ? document.querySelector<HTMLElement>(`.tile[data-path="${CSS.escape(curItem.path)}"]`)
+      : null;
+    const r = tile?.getBoundingClientRect() ?? null;
+    const seen = Boolean(r && r.bottom > 0 && r.top < window.innerHeight);
+    if (media && !(seen && fly(media, r, true)) && !isReducedMotion()) {
+      media.animate(
+        [{ opacity: 1 }, { opacity: 0, transform: 'scale(0.97)' }],
+        { duration: 260, easing: OUT, fill: 'forwards' }
+      );
     }
     window.setTimeout(() => {
-      setClosing(false);
-      onClose();
+      if (openSeqRef.current === seq && !box.classList.contains('on')) {
+        box.hidden = true;
+        stage.replaceChildren();
+        onClose();
+      }
     }, 420);
   };
+
+  useEffect(() => {
+    const onVis = () => {
+      if (document.hidden) boxRef.current?.querySelector('video')?.pause();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -93,73 +159,27 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
     return () => window.removeEventListener('keydown', onKey);
   }, [open, index, items.length]);
 
-  if (!open || !item) return null;
-
-  const isVideo = VIDEO_RE.test(item.name);
-
-  const onMediaReady = (node: HTMLImageElement | HTMLVideoElement) => {
-    mediaRef.current = node;
-    const side = prevIdxRef.current < 0 ? 0 : Math.sign(index - prevIdxRef.current);
-    prevIdxRef.current = index;
-    requestAnimationFrame(() => {
-      if (fromRect && !fromUsedRef.current) {
-        fromUsedRef.current = true;
-        node.style.transition = 'none';
-        node.classList.add('in');
-        fly(node, fromRect);
-      } else {
-        node.classList.add('in');
-        if (side && !isReducedMotion()) {
-          node.animate(
-            [
-              { opacity: 0, translate: `${side * 56}px 0` },
-              { opacity: 1, translate: '0 0' }
-            ],
-            { duration: 460, easing: OUT }
-          );
-        }
-      }
-    });
-  };
-
   return (
     <div
-      className={`lightbox${visible ? ' on' : ''}`}
+      className="lightbox"
       id="lightbox"
+      ref={boxRef}
+      hidden
       onClick={(e) => {
         if (e.target === e.currentTarget || (e.target as HTMLElement).id === 'lb-stage') handleClose();
       }}
     >
-      <div className="lb-stage" id="lb-stage">
-        {isVideo && item.url ? (
-          <video
-            key={item.path}
-            src={item.url}
-            controls
-            autoPlay
-            loop
-            onLoadedData={(e) => onMediaReady(e.currentTarget)}
-          />
-        ) : item.url ? (
-          <img
-            key={item.path}
-            src={item.url}
-            alt=""
-            onLoad={(e) => onMediaReady(e.currentTarget)}
-          />
-        ) : null}
-      </div>
+      <div className="lb-stage" id="lb-stage" ref={stageRef} />
       <div className="lb-bar">
-        <span id="lb-cap">
-          {item.what}：{item.cap}
-        </span>
+        <span id="lb-cap">{item ? `${item.what}：${item.cap}` : ''}</span>
         <span className="n num" id="lb-n">
-          {index + 1} / {items.length}
+          {open ? `${index + 1} / ${items.length}` : ''}
         </span>
         <button
           type="button"
           id="lb-open"
           onClick={(e) => {
+            if (!item) return;
             ticked(e.currentTarget);
             void postAction('/reveal', { path: item.path, show: false }).catch(() => {});
           }}
@@ -170,6 +190,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
           type="button"
           id="lb-show"
           onClick={(e) => {
+            if (!item) return;
             ticked(e.currentTarget);
             void postAction('/reveal', { path: item.path, show: true }).catch(() => {});
           }}
@@ -182,7 +203,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
         className="lb-nav prev"
         id="lb-prev"
         aria-label="上一个"
-        onClick={() => onChangeIndex((index - 1 + items.length) % items.length)}
+        onClick={() => open && onChangeIndex((index - 1 + items.length) % items.length)}
       >
         <svg viewBox="0 0 16 16">
           <path d="M10 3 5 8l5 5" />
@@ -193,7 +214,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
         className="lb-nav next"
         id="lb-next"
         aria-label="下一个"
-        onClick={() => onChangeIndex((index + 1) % items.length)}
+        onClick={() => open && onChangeIndex((index + 1) % items.length)}
       >
         <svg viewBox="0 0 16 16">
           <path d="m6 3 5 5-5 5" />

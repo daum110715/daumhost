@@ -234,6 +234,11 @@ jobs:
           mkdir -p apps/desktop/src-tauri/resources/web
           cp "target/release/daumhostd${EXT}" "apps/desktop/src-tauri/resources/daumhostd${EXT}"
           cp -r apps/web/dist/* apps/desktop/src-tauri/resources/web/
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            NODE_BIN=$(command -v node.exe || command -v node)
+            mkdir -p apps/desktop/src-tauri/resources/node
+            cp "${NODE_BIN}" apps/desktop/src-tauri/resources/node/node.exe
+          fi
           node -e '
             const fs = require("fs");
             const p = "apps/desktop/src-tauri/tauri.conf.json";
@@ -273,12 +278,38 @@ jobs:
           cp "bin/daumhost-bridge${EXT}" "release-staging/daumhost-bridge-${PLATFORM}${EXT}"
           cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" "release-staging/daumhost-desktop-${PLATFORM}${EXT}"
 
-          # Portable archive containing all executables + web UI
+          # Cross-platform web UI files (staged flat as web__* for signed release.json in-app updates)
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            node -e '
+              const fs = require("fs");
+              const path = require("path");
+              const src = "apps/web/dist";
+              const dst = "release-staging";
+              const walk = (dir) => {
+                for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                  const full = path.join(dir, ent.name);
+                  if (ent.isDirectory()) walk(full);
+                  else {
+                    const rel = path.relative(src, full).split(path.sep).join("__");
+                    fs.copyFileSync(full, path.join(dst, "web__" + rel));
+                  }
+                }
+              };
+              walk(src);
+            '
+          fi
+
+          # Portable archive containing all executables + web UI (+ bundled node.exe on Windows)
           cp "target/release/daumhostd${EXT}" portable/
           cp "bin/daumhost${EXT}" portable/
           cp "bin/daumhost-bridge${EXT}" portable/
           cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" portable/
           cp -r apps/web/dist/* portable/web/
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            NODE_BIN=$(command -v node.exe || command -v node)
+            mkdir -p portable/node
+            cp "${NODE_BIN}" portable/node/node.exe
+          fi
 
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             pwsh -NoProfile -Command "Compress-Archive -Path 'portable/*' -DestinationPath 'release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.zip' -Force"

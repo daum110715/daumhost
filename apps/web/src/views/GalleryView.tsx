@@ -1,6 +1,7 @@
-import { formatDay, ticked } from '../anim';
+import { useEffect, useRef } from 'react';
+import { ticked } from '../anim';
 import { postAction } from '../api';
-import { formatTook } from '../host';
+import { formatDay, formatTook } from '../host';
 import type { LightboxItem } from '../components/Lightbox';
 import type { ShelfGroup } from '../types';
 
@@ -13,13 +14,24 @@ const caption = (name: string) => name.split('/').pop() ?? name;
 const isVideoFile = (name: string) => /\.(mp4|webm)$/i.test(name);
 
 export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
+  const seenRef = useRef<Set<string> | null>(null);
+  const arrived = new Set<string>();
+  if (seenRef.current) {
+    for (const g of groups) {
+      if (!seenRef.current.has(g.name)) arrived.add(g.name);
+    }
+  }
+  useEffect(() => {
+    seenRef.current = new Set(groups.map((g) => g.name));
+  }, [groups]);
+
   const flatItems: LightboxItem[] = groups.flatMap((g) =>
     g.files
       .filter((f) => Boolean(f.url))
       .map((f) => ({ ...f, cap: caption(f.name), what: g.what }))
   );
 
-  const firstPath = flatItems[0]?.path;
+  const firstPath = flatItems[0]?.path ?? groups[0]?.files[0]?.path;
 
   return (
     <section className="page" id="page-gallery">
@@ -32,7 +44,7 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
           type="button"
           className="link end"
           id="g-folder"
-          hidden={!groups.length || !firstPath}
+          hidden={!groups.length}
           onClick={(e) => {
             if (!firstPath) return;
             ticked(e.currentTarget);
@@ -45,7 +57,10 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
 
       <div id="groups" style={{ marginTop: '18px' }}>
         {groups.map((g) => (
-          <section className="group" key={`${g.name}-${g.at}`}>
+          <section
+            className={`group${arrived.has(g.name) ? ' arrive' : ''}`}
+            key={`${g.name}-${g.at}`}
+          >
             <div className="group-head">
               <b>{g.what}</b>
               <span>

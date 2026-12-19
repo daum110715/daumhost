@@ -24,6 +24,12 @@ interface TauriGlobal {
   core?: {
     invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   };
+  event?: {
+    listen: <T = unknown>(
+      event: string,
+      handler: (event: { payload: T }) => void
+    ) => Promise<() => void>;
+  };
   window?: {
     getCurrentWindow: () => TauriWindowHandle;
   };
@@ -89,7 +95,56 @@ export function tellWindowLook(): void {
   const dark = getComputedStyle(document.documentElement).colorScheme === 'dark';
   const ground = cssColorHex('var(--ground)');
   const edge = cssColorHex('var(--line)');
-  void invoke('apply_window_look', { dark, ground, edge }).catch(() => {});
+  const tones = ['busy', 'ok', 'wait', 'bad', 'off'].map((name) => cssColorHex(`var(--${name})`));
+  void invoke('apply_window_look', { dark, ground, edge, tones }).catch(() => {});
+}
+
+export function openBrowser(): void {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (invoke) {
+    void invoke('open_browser').catch(() => window.open(window.location.href, '_blank'));
+    return;
+  }
+  window.open(window.location.href, '_blank');
+}
+
+export function openLog(): Promise<boolean> {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (invoke) {
+    return invoke('open_log')
+      .then(() => true)
+      .catch(() => false);
+  }
+  return Promise.resolve(false);
+}
+
+export async function elevateRestart(): Promise<string> {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) return 'error:unsupported';
+  try {
+    return await invoke<string>('elevate_restart');
+  } catch (err) {
+    return `error:${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+export function listenWindowActive(cb: (active: boolean) => void): () => void {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return () => {};
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  void listen<boolean>('active', (ev) => {
+    if (!disposed) cb(Boolean(ev.payload));
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
 }
 
 export function applyThemeWithTransition(
@@ -145,39 +200,46 @@ export function applyThemeWithTransition(
   }
 }
 
-export function formatTook(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s} 秒`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m} 分 ${s % 60} 秒`;
-  const h = Math.floor(m / 60);
-  return `${h} 小时 ${m % 60} 分`;
-}
+const pad = (n: number) => String(n).padStart(2, '0');
 
 export function formatClock(ts?: number | null): string {
   if (!ts) return '';
-  return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
+  const d = new Date(ts);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatStamp(ts?: number | null): string {
+  if (!ts) return '';
+  return `${formatClock(ts)}:${pad(new Date(ts).getSeconds())}`;
+}
+
+export function formatDay(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return d.toDateString() === new Date().toDateString()
+    ? `今天 ${formatClock(ts)}`
+    : `${d.getMonth() + 1}月${d.getDate()}日 ${formatClock(ts)}`;
+}
+
+export function formatTook(ms: number): string {
+  const safe = Math.max(0, ms);
+  const s = Math.round(safe / 1000);
+  return safe < 60000
+    ? `${(safe / 1000).toFixed(safe < 10000 ? 1 : 0)} 秒`
+    : `${Math.floor(s / 60)} 分 ${pad(s % 60)} 秒`;
 }
 
 export function formatAgo(ts: number): string {
-  const diff = Math.max(0, Date.now() - ts);
-  const s = Math.floor(diff / 1000);
-  if (s < 60) return '刚刚';
-  const m = Math.floor(s / 60);
+  const m = Math.floor((Date.now() - ts) / 60000);
+  if (m < 1) return '刚刚';
   if (m < 60) return `${m} 分钟前`;
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h} 小时前`;
-  return `${Math.floor(h / 24)} 天前`;
+  return h < 24 ? `${h} 小时前` : `${Math.floor(h / 24)} 天前`;
 }
 
 export function formatUptime(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ${m % 60}m`;
-  return `${Math.floor(h / 24)}d ${h % 24}h`;
+  return `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
 }
 
 export function formatBytesShort(bytes: number): string {

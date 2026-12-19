@@ -161,6 +161,17 @@ pub struct ValidatedShellRequest {
     pub workspace: Option<String>,
 }
 
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn validate_shell_request(
     command: &str,
     cwd_rel: Option<&str>,
@@ -179,16 +190,25 @@ pub fn validate_shell_request(
                 .into(),
         )
     })?;
-    let root = std::fs::canonicalize(root_path).map_err(|e| {
+    let root = strip_verbatim_prefix(&std::fs::canonicalize(root_path).map_err(|e| {
         CoreError::InvalidInput(format!("workspace path invalid ({}): {e}", root_path.display()))
-    })?;
+    })?);
     let target = match cwd_rel {
         Some(sub) if !sub.is_empty() => root.join(sub),
         _ => root.clone(),
     };
-    let cwd = std::fs::canonicalize(&target)
-        .map_err(|e| CoreError::InvalidInput(format!("cwd invalid: {e}")))?;
-    if !unrestricted && !cwd.starts_with(&root) {
+    let cwd = strip_verbatim_prefix(
+        &std::fs::canonicalize(&target)
+            .map_err(|e| CoreError::InvalidInput(format!("cwd invalid: {e}")))?,
+    );
+    let inside = if cfg!(windows) {
+        let cs = cwd.to_string_lossy().to_ascii_lowercase();
+        let rs = root.to_string_lossy().to_ascii_lowercase();
+        cs == rs || cs.starts_with(&format!("{rs}\\")) || cs.starts_with(&format!("{rs}/"))
+    } else {
+        cwd.starts_with(&root)
+    };
+    if !unrestricted && !inside {
         return Err(CoreError::Denied(
             "auto mode: cwd must be inside the workspace".into(),
         ));
@@ -209,7 +229,16 @@ pub fn validate_shell_request(
 }
 
 pub fn matches_shell_rule(rule: &ShellRule, command: &str, cwd: &Path) -> bool {
-    rule.command == command && rule.cwd == cwd.to_string_lossy()
+    if rule.command != command {
+        return false;
+    }
+    let clean = strip_verbatim_prefix(cwd);
+    if cfg!(windows) {
+        rule.cwd.eq_ignore_ascii_case(&clean.to_string_lossy())
+            || rule.cwd.eq_ignore_ascii_case(&cwd.to_string_lossy())
+    } else {
+        rule.cwd == clean.to_string_lossy()
+    }
 }
 
 pub fn shell_mode(policy: &ShellPolicyConfig, admin: bool) -> &'static str {

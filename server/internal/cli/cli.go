@@ -63,6 +63,22 @@ commands:
 Every command takes --json to print one JSON object and nothing else.
 Exit status: 0 on success; job exit code if job failed; 1 on refusal/pre-run error; 2 on usage error; 3 if unreachable/paused/queue full.`
 
+var commandHelp = map[string]string{
+	"status":    "usage: daumhost status [--json]\n\nShow whether the device is reached, what runs or waits there, and its workspaces.",
+	"presets":   "usage: daumhost presets [workspace] [--json]\n\nList the presets of all workspaces, or of one workspace, and the arguments they take.",
+	"run":       "usage: daumhost run <workspace>/<preset> [args...] [--src DIR] [--out DIR] [--json]\n\nUpload matching input files from --src (default: .), run the preset, and write outputs to --out.",
+	"shell":     "usage: daumhost shell [--workspace NAME] [--cwd REL] [--timeout SEC] [--json] -- <command...>\n\nRun a command on the device as permitted by its local Shell policy (disabled/auto/yolo).",
+	"workspace": "usage: daumhost workspace [list]\n       daumhost workspace add <name> <path> [--create] [--env K=V]... [--json]\n       daumhost workspace set <name> [--path PATH] [--create] [--env K=V]... [--unset K]... [--json]\n       daumhost workspace remove <name> [--json]",
+	"ls":        "usage: daumhost ls [path] [--json]\n\nList the device's drives (no path) or the entries in a folder.",
+	"clip":      "usage: daumhost clip [--json]\n       daumhost clip ls [--json]\n       daumhost clip set [--file FILE] [text...] [--json]",
+	"power":     "usage: daumhost power <screen-off|hibernate> [--json]\n\nTurn the device's screen off (after 60 s idle) or hibernate it (when idle and not busy).",
+}
+
+func isTTY(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+}
+
 func Run(argv0 string, args []string) int {
 	var xclipData []byte
 	if filepath.Base(argv0) == "xclip" {
@@ -130,7 +146,26 @@ func Run(argv0 string, args []string) int {
 	}
 	words = append(words, rest[i:]...)
 
-	if helpFlag || what == "help" {
+	if helpFlag {
+		if txt, ok := commandHelp[what]; ok {
+			fmt.Println(txt)
+		} else {
+			fmt.Println(mainHelp)
+		}
+		return 0
+	}
+	if what == "help" {
+		if len(words) > 0 {
+			target := words[0]
+			if full, ok := aliases[target]; ok {
+				target = full
+			}
+			if txt, ok := commandHelp[target]; ok {
+				fmt.Println(txt)
+				return 0
+			}
+			return usageError(fmt.Sprintf("unknown command: %s", words[0]), jsonOut)
+		}
 		fmt.Println(mainHelp)
 		return 0
 	}
@@ -248,7 +283,23 @@ func runPresets(hello *protocol.HelloResponse, words []string, jsonOut bool) int
 			return finishJSON(jsonOut, map[string]any{"ok": false, "error": fmt.Sprintf("no workspace %q there", words[0])}, 1)
 		}
 	}
+	if len(words) == 0 && len(hello.Workspaces) == 0 {
+		if jsonOut {
+			return finishJSON(true, map[string]any{"ok": true, "presets": []presetItem{}}, 0)
+		}
+		fmt.Println("no workspaces registered")
+		return 0
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Workspace != list[j].Workspace {
+			return list[i].Workspace < list[j].Workspace
+		}
+		return list[i].Name < list[j].Name
+	})
 	if jsonOut {
+		if list == nil {
+			list = []presetItem{}
+		}
 		return finishJSON(true, map[string]any{"ok": true, "presets": list}, 0)
 	}
 	if len(list) == 0 {
@@ -359,13 +410,25 @@ func runWorkspaceMutate(ctx context.Context, client *transport.Client, hello *pr
 		return finishJSON(jsonOut, map[string]any{"ok": false, "error": "daumhost on the device is too old for --create"}, 1)
 	}
 	envMap := map[string]string{}
-	envRe := regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
+	envRe := regexp.MustCompile(`(?s)^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
 	for _, pair := range multi["env"] {
 		m := envRe.FindStringSubmatch(pair)
 		if m == nil {
 			return usageError("--env: NAME=value, not "+pair, jsonOut)
 		}
 		envMap[m[1]] = m[2]
+	}
+	if action == "add" && single["path"] != "" {
+		return usageError("workspace add: pass the path as the second argument, not --path", jsonOut)
+	}
+	if action == "remove" && (single["path"] != "" || flags["create"] || len(envMap) > 0 || len(multi["unset"]) > 0) {
+		return usageError("workspace remove: takes only the name", jsonOut)
+	}
+	if action == "add" && len(multi["unset"]) > 0 {
+		return usageError("workspace add: --unset is for set", jsonOut)
+	}
+	if action == "set" && single["path"] == "" && len(envMap) == 0 && len(multi["unset"]) == 0 {
+		return usageError("workspace set: give --path, --env or --unset", jsonOut)
 	}
 	reqObj := map[string]any{"action": action, "name": name}
 	if path != "" {
@@ -410,6 +473,21 @@ func runWorkspaceMutate(ctx context.Context, client *transport.Client, hello *pr
 	fmt.Printf("%s workspace %s\n", action, name)
 	if reply.Created != nil {
 		fmt.Printf("made the folder %s\n", *reply.Created)
+	}
+	if len(reply.Imported) > 0 {
+		fmt.Printf("imported settings: %s\n", strings.Join(reply.Imported, ", "))
+	}
+	if reply.Workspace != nil {
+		if reply.Workspace.Error != "" {
+			fmt.Printf("  error: %s\n", reply.Workspace.Error)
+		}
+		if len(reply.Workspace.Missing) > 0 {
+			fmt.Printf("  not set up yet: %s\n", strings.Join(reply.Workspace.Missing, ", "))
+		}
+		if len(reply.Workspace.Presets) > 0 {
+			sort.Strings(reply.Workspace.Presets)
+			fmt.Printf("  presets: %s\n", strings.Join(reply.Workspace.Presets, ", "))
+		}
 	}
 	return 0
 }
@@ -481,10 +559,20 @@ func runClipRead(words []string, single map[string]string, jsonOut bool) int {
 		for _, e := range list {
 			ts := time.UnixMilli(e.At).Format("2006-01-02 15:04:05")
 			kind := "text   "
+			detail := e.Path
 			if e.Type == "image" {
 				kind = "picture"
+			} else if raw, rerr := os.ReadFile(e.Path); rerr == nil {
+				snippet := strings.Join(strings.Fields(string(raw)), " ")
+				runes := []rune(snippet)
+				if len(runes) > 60 {
+					snippet = string(runes[:59]) + "…"
+				}
+				if snippet != "" {
+					detail = snippet
+				}
 			}
-			fmt.Printf("%s  %s  %8s  %s\n", ts, kind, formatBytes(e.Size), e.Path)
+			fmt.Printf("%s  %s  %8s  %s\n", ts, kind, formatBytes(e.Size), detail)
 		}
 		return 0
 	}
@@ -514,6 +602,9 @@ func runClipRead(words []string, single map[string]string, jsonOut bool) int {
 		return finishJSON(true, map[string]any{"ok": true, "path": latest.Path, "type": latest.Type, "size": latest.Size, "at": latest.At, "text": string(raw)}, 0)
 	}
 	_, _ = os.Stdout.Write(raw)
+	if isTTY(os.Stdout) && len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		fmt.Println()
+	}
 	return 0
 }
 
@@ -525,6 +616,9 @@ func runClipSet(ctx context.Context, client *transport.Client, hello *protocol.H
 		return finishJSON(jsonOut, map[string]any{"ok": false, "error": "clipboard sync is disabled in local daumhost settings"}, 1)
 	}
 	given := words[1:]
+	if single["file"] != "" && len(given) > 0 {
+		return usageError("clip set: use either --file or text arguments, not both", jsonOut)
+	}
 	var data []byte
 	var err error
 	if xclipData != nil {
@@ -533,6 +627,8 @@ func runClipSet(ctx context.Context, client *transport.Client, hello *protocol.H
 		data, err = os.ReadFile(f)
 	} else if len(given) > 0 {
 		data = []byte(strings.Join(given, " "))
+	} else if isTTY(os.Stdin) {
+		return usageError("clip set: give text, --file, or pipe data on stdin", jsonOut)
 	} else {
 		data, err = io.ReadAll(os.Stdin)
 	}
@@ -657,11 +753,17 @@ func runJob(ctx context.Context, client *transport.Client, hello *protocol.Hello
 			payload["cwd"] = cwd
 		}
 		if tStr := single["timeout"]; tStr != "" {
-			if t, err := strconv.Atoi(tStr); err == nil {
-				payload["timeout"] = t
+			t, err := strconv.Atoi(tStr)
+			if err != nil || t < 1 || t > 86400 {
+				return usageError("--timeout: whole seconds from 1 to 86400", jsonOut)
 			}
+			payload["timeout"] = t
 		}
-		meta = map[string]any{"kind": "shell", "command": cmdStr, "workspace": single["workspace"]}
+		var wsMeta any = nil
+		if ws := single["workspace"]; ws != "" {
+			wsMeta = ws
+		}
+		meta = map[string]any{"kind": "shell", "command": cmdStr, "workspace": wsMeta}
 	}
 
 	gzBody, err := protocol.GzipJSON(payload)
@@ -779,11 +881,12 @@ func runJob(ctx context.Context, client *transport.Client, hello *protocol.Hello
 			fmt.Println("exit code: not started")
 		}
 	} else {
-		lines := strings.Split(strings.TrimSpace(reply.Log), "\n")
-		if len(lines) > 20 {
-			lines = lines[len(lines)-20:]
-		}
-		if len(lines) > 0 && lines[0] != "" {
+		trimmed := strings.TrimSpace(reply.Log)
+		if trimmed != "" {
+			lines := strings.Split(trimmed, "\n")
+			if len(lines) > 20 {
+				lines = lines[len(lines)-20:]
+			}
 			fmt.Println(strings.Join(lines, "\n"))
 		}
 	}
@@ -804,15 +907,24 @@ func printWorkspaces(list []protocol.WorkspaceOffer) {
 		return
 	}
 	for _, w := range list {
-		fmt.Printf("\n%s  (%s)\n", w.Name, w.Path)
+		par := ""
+		if w.Parallel > 1 {
+			par = fmt.Sprintf("  [up to %d at once]", w.Parallel)
+		}
+		fmt.Printf("\n%s  (%s)%s\n", w.Name, w.Path, par)
 		if w.Error != "" {
 			fmt.Printf("  error: %s\n", w.Error)
 		}
 		if len(w.Missing) > 0 {
 			fmt.Printf("  not set up yet: %s\n", strings.Join(w.Missing, ", "))
 		}
-		for name, p := range w.Presets {
-			fmt.Printf("  %s/%s  %s\n", w.Name, name, p.Description)
+		pnames := make([]string, 0, len(w.Presets))
+		for name := range w.Presets {
+			pnames = append(pnames, name)
+		}
+		sort.Strings(pnames)
+		for _, name := range pnames {
+			fmt.Printf("  %s/%s  %s\n", w.Name, name, w.Presets[name].Description)
 		}
 	}
 }

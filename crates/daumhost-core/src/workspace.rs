@@ -6,10 +6,63 @@ use crate::protocol::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+type SpecCacheKey = PathBuf;
+type SpecCacheVal = (Option<SystemTime>, u64, WorkspaceSpec);
+
+fn spec_cache() -> &'static Mutex<HashMap<SpecCacheKey, SpecCacheVal>> {
+    static CACHE: OnceLock<Mutex<HashMap<SpecCacheKey, SpecCacheVal>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        let ca = ab[i];
+        let cb = bb[j];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let sa = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let sb = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na = &ab[sa..i];
+            let nb = &bb[sb..j];
+            let ta = na.iter().position(|&c| c != b'0').map(|k| &na[k..]).unwrap_or(&[]);
+            let tb = nb.iter().position(|&c| c != b'0').map(|k| &nb[k..]).unwrap_or(&[]);
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            let zord = na.len().cmp(&nb.len());
+            if zord != std::cmp::Ordering::Equal {
+                return zord;
+            }
+        } else {
+            let ac = a[i..].chars().next().unwrap();
+            let bc = b[j..].chars().next().unwrap();
+            let al = ac.to_lowercase().next().unwrap_or(ac);
+            let bl = bc.to_lowercase().next().unwrap_or(bc);
+            let ord = al.cmp(&bl);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            i += ac.len_utf8();
+            j += bc.len_utf8();
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
 
 pub const SPEC_FILE: &str = "daumhost.json";
 
@@ -235,10 +288,19 @@ pub fn validate_spec(spec: WorkspaceSpec) -> CoreResult<WorkspaceSpec> {
 
 pub fn read_spec(workspace_path: &Path) -> WorkspaceSpec {
     let file = workspace_path.join(SPEC_FILE);
-    if !file.exists() {
+    let Ok(meta) = fs::metadata(&file) else {
         return WorkspaceSpec::default();
+    };
+    let mtime = meta.modified().ok();
+    let size = meta.len();
+    if let Ok(cache) = spec_cache().lock() {
+        if let Some((cm, cs, spec)) = cache.get(&file) {
+            if *cm == mtime && *cs == size {
+                return spec.clone();
+            }
+        }
     }
-    match fs::read_to_string(&file)
+    let spec = match fs::read_to_string(&file)
         .map_err(|e| format!("{SPEC_FILE}: {e}"))
         .and_then(|s| serde_json::from_str::<WorkspaceSpec>(&s).map_err(|e| format!("{SPEC_FILE}: {e}")))
         .and_then(|spec| validate_spec(spec).map_err(|e| format!("{SPEC_FILE}: {e}")))
@@ -248,7 +310,11 @@ pub fn read_spec(workspace_path: &Path) -> WorkspaceSpec {
             error: Some(msg),
             ..WorkspaceSpec::default()
         },
+    };
+    if let Ok(mut cache) = spec_cache().lock() {
+        cache.insert(file, (mtime, size, spec.clone()));
     }
+    spec
 }
 
 pub fn resolve_workspaces(list: &[WorkspaceEntry]) -> Vec<ResolvedWorkspace> {
@@ -480,10 +546,31 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let pa = normalize_path(a);
+    let pb = normalize_path(b);
+    if cfg!(windows) {
+        pa.to_string_lossy()
+            .eq_ignore_ascii_case(&pb.to_string_lossy())
+    } else {
+        pa == pb
+    }
+}
+
 pub fn within_path(path: &Path, root: &Path) -> bool {
     let p = normalize_path(path);
     let r = normalize_path(root);
-    p == r || p.starts_with(&r)
+    if cfg!(windows) {
+        let ps = p.to_string_lossy().to_ascii_lowercase();
+        let rs = r.to_string_lossy().to_ascii_lowercase();
+        let rs_trimmed = rs.trim_end_matches(['\\', '/']);
+        ps == rs
+            || ps == rs_trimmed
+            || ps.starts_with(&format!("{rs_trimmed}\\"))
+            || ps.starts_with(&format!("{rs_trimmed}/"))
+    } else {
+        p == r || p.starts_with(&r)
+    }
 }
 
 pub fn full_path(raw: &str) -> CoreResult<PathBuf> {
@@ -687,7 +774,7 @@ pub fn plan_workspace_change(
             if let Some(ref raw_path) = input.path {
                 let (folder_path, will_create) = check_folder(raw_path, create_flag)?;
                 let new_str = folder_path.to_string_lossy().to_string();
-                if new_str != entry.path {
+                if !same_path(&folder_path, Path::new(&entry.path)) {
                     if will_create {
                         created_dir = Some(new_str.clone());
                     }
@@ -826,7 +913,7 @@ pub fn list_folder(path: Option<&str>, max: usize) -> CoreResult<BrowseReply> {
                 std::cmp::Ordering::Greater
             }
         } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            natural_cmp(&a.name, &b.name)
         }
     });
     let more = items.len().saturating_sub(max);

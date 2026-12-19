@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { isReducedMotion, OUT } from '../anim';
 import { getTauriWindow, type ResizeEdge } from '../host';
 
 interface TitlebarProps {
@@ -13,6 +14,8 @@ const EDGE_MAP: Record<string, ResizeEdge> = {
 
 export function Titlebar({ framed }: TitlebarProps) {
   const [maximized, setMaximized] = useState(false);
+  const maxSvgRef = useRef<SVGSVGElement>(null);
+  const prevMaxRef = useRef(false);
 
   useEffect(() => {
     if (!framed) return;
@@ -37,6 +40,16 @@ export function Titlebar({ framed }: TitlebarProps) {
   useEffect(() => {
     document.documentElement.classList.toggle('framed', framed);
     document.documentElement.classList.toggle('max', framed && maximized);
+    if (prevMaxRef.current !== maximized && !isReducedMotion() && maxSvgRef.current) {
+      maxSvgRef.current.animate(
+        [
+          { opacity: 0, scale: '0.6' },
+          { opacity: 1, scale: '1' }
+        ],
+        { duration: 260, easing: OUT }
+      );
+    }
+    prevMaxRef.current = maximized;
   }, [framed, maximized]);
 
   if (!framed) return null;
@@ -82,13 +95,13 @@ export function Titlebar({ framed }: TitlebarProps) {
           type="button"
           className="tb"
           id="tb-max"
-          aria-label={maximized ? '还原' : '最大化'}
+          aria-label={maximized ? '向下还原' : '最大化'}
           onClick={() => win && void win.toggleMaximize().catch(() => {})}
         >
-          <svg viewBox="0 0 10 10" aria-hidden="true">
+          <svg ref={maxSvgRef} viewBox="0 0 10 10" aria-hidden="true">
             <path
               id="tb-max-icon"
-              d={maximized ? 'M0.5 2.5h7v7h-7zM2.5 2.5V0.5h7v7h-2' : 'M0.5 0.5h9v9h-9z'}
+              d={maximized ? 'M2.5 2.5V0.5h7v7h-2M0.5 2.5h7v7h-7z' : 'M0.5 0.5h9v9h-9z'}
             />
           </svg>
         </button>

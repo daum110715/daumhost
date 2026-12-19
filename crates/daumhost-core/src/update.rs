@@ -399,12 +399,15 @@ pub async fn check_github_releases(
                 resp.status().as_u16()
             )));
         }
-        let env: SignedReleaseEnvelope = resp
-            .json()
+        let raw_text = resp
+            .text()
             .await
-            .map_err(|e| CoreError::Internal(format!("invalid release.json envelope: {e}")))?;
-        let manifest: ReleaseManifest = serde_json::from_str(&env.manifest)
-            .map_err(|e| CoreError::Internal(format!("invalid release manifest JSON: {e}")))?;
+            .map_err(|e| CoreError::Internal(format!("invalid release.json body: {e}")))?;
+        let pubkey = std::env::var("DAUMHOST_UPDATE_PUBKEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_release_public_key().to_string());
+        let manifest = open_release(&raw_text, &pubkey)?;
         let current = SemVer::parse(current_version)
             .ok_or_else(|| CoreError::Internal("invalid current version".into()))?;
         let latest = SemVer::parse(&manifest.version)
@@ -541,7 +544,25 @@ where
         }
     }
 
-    // 3. Backup existing target files before modifying install_dir
+    // 3. Backup existing target files (and obsolete files from prior manifest) before modifying install_dir
+    let prev_manifest = fs::read_to_string(install_dir.join(RELEASE_FILE))
+        .ok()
+        .and_then(|s| open_release(&s, pubkey_pem).ok());
+    let (_, obsolete_files) = match prev_manifest.as_ref() {
+        Some(prev) => diff_release(install_dir, Some(prev), &manifest),
+        None => (Vec::new(), Vec::new()),
+    };
+    let obsolete_files: Vec<String> = obsolete_files
+        .into_iter()
+        .filter(|rel| {
+            let entry_plat = prev_manifest
+                .as_ref()
+                .and_then(|pm| pm.files.get(rel))
+                .and_then(|f| f.platform.as_deref());
+            entry_plat.is_none() || entry_plat == Some(target_platform.as_str())
+        })
+        .collect();
+
     let backup_dir = data_dir
         .join("update-backup")
         .join(format!("from-{}", current_version.replace('/', "_")));
@@ -563,6 +584,19 @@ where
             created_files.push((*rel_path).clone());
         }
     }
+    for rel_path in &obsolete_files {
+        let target = install_dir.join(rel_path);
+        if target.exists() {
+            let bak = backup_dir.join(rel_path);
+            if let Some(parent) = bak.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&target, &bak)?;
+            if !backed_up.contains(rel_path) {
+                backed_up.push(rel_path.clone());
+            }
+        }
+    }
 
     let record = UpdateRollbackRecord {
         from_version: current_version.to_string(),
@@ -574,7 +608,7 @@ where
     let record_path = data_dir.join("rollback.json");
     fs::write(&record_path, serde_json::to_string_pretty(&record)?)?;
 
-    // 4. Apply staged files atomically; roll back automatically on error or failed self-check
+    // 4. Apply staged files atomically; remove obsolete files; roll back automatically on error
     let apply_result: CoreResult<()> = (|| {
         for (rel_path, entry) in &target_files {
             let src = staging_dir.join(rel_path);
@@ -589,7 +623,11 @@ where
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
             }
         }
+        for rel_path in &obsolete_files {
+            let _ = fs::remove_file(install_dir.join(rel_path));
+        }
         self_check(install_dir, &manifest)?;
+        let _ = fs::write(install_dir.join(RELEASE_FILE), &manifest_text);
         Ok(())
     })();
 
@@ -661,9 +699,16 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
         }
     }
     if fs::rename(&tmp, dst).is_err() {
-        // Windows cannot overwrite a running executable in-place; move it aside first.
-        let old = dst.with_extension("old");
-        let _ = fs::remove_file(&old);
+        // Windows cannot overwrite a running executable in-place; move it aside with a timestamped name.
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let name = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let old = dst.with_file_name(format!("{name}.old-{ts}"));
         if dst.exists() {
             fs::rename(dst, &old)?;
         }
@@ -674,6 +719,20 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
         }
     }
     Ok(())
+}
+
+/// Remove stale `.old` / `.old-<ts>` files left over from prior in-place Windows updates.
+pub fn clear_old_backups(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.ends_with(".old") || s.contains(".old-") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn diff_release(

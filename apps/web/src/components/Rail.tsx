@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { drawRailIcon, useCountUp } from '../anim';
-import { getTauriWindow } from '../host';
+import { drawRailIcon, ticked, useCountUp } from '../anim';
+import { getTauriWindow, openBrowser } from '../host';
 
 export type PageId =
   | 'home'
@@ -45,79 +45,97 @@ export function Rail({
 }: RailProps) {
   const navRef = useRef<HTMLElement>(null);
   const subRef = useRef<HTMLDivElement>(null);
+  const hoverOnRef = useRef(false);
+  const plateOnRef = useRef(false);
+  const prevTopRef = useRef<string>('');
+
   const [sliderStyle, setSliderStyle] = useState<React.CSSProperties>({});
-  const [hoverStyle, setHoverStyle] = useState<React.CSSProperties>({ opacity: 0 });
-  const [plateStyle, setPlateStyle] = useState<React.CSSProperties>({});
+  const [hoverClass, setHoverClass] = useState('hover');
+  const [hoverStyle, setHoverStyle] = useState<React.CSSProperties>({});
+  const [plateStyle, setPlateStyle] = useState<React.CSSProperties>({ opacity: 0 });
   const galleryText = useCountUp(galleryCount);
 
   const inSettings = SETTINGS_PAGES.some((s) => s.id === page);
+  const topGroup = inSettings ? 'settings' : page;
   const missingAny = missingConnection || missingWorkspaces;
 
-  useLayoutEffect(() => {
+  const placeSlider = () => {
     const nav = navRef.current;
     if (!nav) return;
-    const selector = inSettings ? 'button[data-group="settings"]' : `button[data-page="${page}"]`;
-    const active = nav.querySelector<HTMLButtonElement>(selector);
-    if (!active) return;
-    const nr = nav.getBoundingClientRect();
-    const ar = active.getBoundingClientRect();
-    setSliderStyle({
-      transform: `translateY(${ar.top - nr.top}px)`,
-      height: `${ar.height}px`
-    });
-  }, [page, inSettings]);
-
-  useEffect(() => {
-    const nav = navRef.current;
-    if (!nav) return;
-    const selector = inSettings ? 'button[data-group="settings"]' : `button[data-page="${page}"]`;
-    const svg = nav.querySelector<SVGSVGElement>(`${selector} svg`);
-    drawRailIcon(svg);
-  }, [page, inSettings]);
-
-  useLayoutEffect(() => {
+    const active = nav.querySelector<HTMLButtonElement>(
+      inSettings ? 'button[data-group="settings"]' : `button[data-page="${page}"]`
+    );
+    if (active) {
+      setSliderStyle({
+        transform: `translateY(${active.offsetTop}px)`
+      });
+    }
     const sub = subRef.current;
-    if (!sub || !inSettings) return;
-    const active = sub.querySelector<HTMLButtonElement>(`button[data-page="${page}"]`);
-    const inner = sub.querySelector('div');
-    if (!active || !inner) return;
-    const sr = inner.getBoundingClientRect();
-    const ar = active.getBoundingClientRect();
-    setPlateStyle({
-      transform: `translateY(${ar.top - sr.top}px)`,
-      height: `${ar.height}px`
-    });
+    const subBtn = sub?.querySelector<HTMLButtonElement>(`button[data-page="${page}"]`);
+    if (!subBtn || !inSettings) {
+      plateOnRef.current = false;
+      setPlateStyle({ opacity: 0 });
+      return;
+    }
+    if (!plateOnRef.current) {
+      plateOnRef.current = true;
+      setPlateStyle({
+        opacity: 1,
+        transition: 'none',
+        transform: `translateY(${subBtn.offsetTop}px)`
+      });
+      requestAnimationFrame(() => {
+        setPlateStyle({
+          opacity: 1,
+          transform: `translateY(${subBtn.offsetTop}px)`
+        });
+      });
+    } else {
+      setPlateStyle({
+        opacity: 1,
+        transform: `translateY(${subBtn.offsetTop}px)`
+      });
+    }
+  };
+
+  useLayoutEffect(() => {
+    placeSlider();
+    const timer = window.setTimeout(placeSlider, 360);
+    return () => window.clearTimeout(timer);
   }, [page, inSettings]);
 
   useEffect(() => {
-    const onResize = () => {
-      const nav = navRef.current;
-      if (!nav) return;
-      const selector = inSettings ? 'button[data-group="settings"]' : `button[data-page="${page}"]`;
-      const active = nav.querySelector<HTMLButtonElement>(selector);
-      if (active) {
-        const nr = nav.getBoundingClientRect();
-        const ar = active.getBoundingClientRect();
-        setSliderStyle({
-          transform: `translateY(${ar.top - nr.top}px)`,
-          height: `${ar.height}px`
-        });
-      }
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [page, inSettings]);
-
-  const onNavHover = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (prevTopRef.current === topGroup) return;
+    prevTopRef.current = topGroup;
     const nav = navRef.current;
     if (!nav) return;
-    const nr = nav.getBoundingClientRect();
-    const br = e.currentTarget.getBoundingClientRect();
-    setHoverStyle({
-      opacity: 1,
-      transform: `translateY(${br.top - nr.top}px)`,
-      height: `${br.height}px`
-    });
+    const selector = inSettings ? 'button[data-group="settings"]' : `button[data-page="${page}"]`;
+    drawRailIcon(nav.querySelector<SVGSVGElement>(`${selector} svg`));
+  }, [topGroup, page, inSettings]);
+
+  useEffect(() => {
+    window.addEventListener('resize', placeSlider);
+    return () => window.removeEventListener('resize', placeSlider);
+  }, [page, inSettings]);
+
+  const onNavPointerOver = (e: React.PointerEvent<HTMLElement>) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('.nav > button');
+    if (!b || b.getAttribute('aria-current') === 'page') {
+      hoverOnRef.current = false;
+      setHoverClass('hover');
+      return;
+    }
+    if (!hoverOnRef.current) {
+      hoverOnRef.current = true;
+      setHoverStyle({ transition: 'none', transform: `translateY(${b.offsetTop}px)` });
+      requestAnimationFrame(() => {
+        setHoverStyle({ transform: `translateY(${b.offsetTop}px)` });
+        setHoverClass('hover on');
+      });
+    } else {
+      setHoverStyle({ transform: `translateY(${b.offsetTop}px)` });
+      setHoverClass('hover on');
+    }
   };
 
   const onRailMouseDown = (e: React.MouseEvent) => {
@@ -146,9 +164,13 @@ export function Rail({
         className="nav"
         aria-label="页面"
         ref={navRef}
-        onMouseLeave={() => setHoverStyle((s) => ({ ...s, opacity: 0 }))}
+        onPointerOver={onNavPointerOver}
+        onPointerLeave={() => {
+          hoverOnRef.current = false;
+          setHoverClass('hover');
+        }}
       >
-        <i className="hover" id="hover" aria-hidden="true" style={hoverStyle} />
+        <i className={hoverClass} id="hover" aria-hidden="true" style={hoverStyle} />
         <i className="slider" id="slider" aria-hidden="true" style={sliderStyle} />
 
         <button
@@ -156,7 +178,6 @@ export function Rail({
           data-page="home"
           title="总览"
           aria-current={page === 'home' ? 'page' : undefined}
-          onMouseEnter={onNavHover}
           onClick={() => onSelect('home')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -172,7 +193,6 @@ export function Rail({
           data-page="gallery"
           title="输出"
           aria-current={page === 'gallery' ? 'page' : undefined}
-          onMouseEnter={onNavHover}
           onClick={() => onSelect('gallery')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -191,7 +211,6 @@ export function Rail({
           data-page="feed"
           title="动态"
           aria-current={page === 'feed' ? 'page' : undefined}
-          onMouseEnter={onNavHover}
           onClick={() => onSelect('feed')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -206,8 +225,7 @@ export function Rail({
           data-group="settings"
           title="设置"
           aria-current={inSettings ? 'page' : undefined}
-          onMouseEnter={onNavHover}
-          onClick={() => onSelect(inSettings ? page : 'connection')}
+          onClick={() => onSelect('connection')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 8h8.4M17.6 8H20M4 16h2.4M11.6 16H20" pathLength="1" />
@@ -252,20 +270,22 @@ export function Rail({
             <b id="chip">{chipText}</b>
             <small id="chip-sub">{chipSub}</small>
           </span>
-          {framed && (
-            <button
-              type="button"
-              className="link"
-              id="in-browser"
-              aria-label="在浏览器中打开"
-              title="在浏览器中打开"
-              onClick={() => window.open(window.location.href, '_blank')}
-            >
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path d="M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9.5V12a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V6A1.5 1.5 0 0 1 4 4.5h2.5" />
-              </svg>
-            </button>
-          )}
+          <button
+            type="button"
+            className="link"
+            id="in-browser"
+            hidden={!framed}
+            aria-label="在浏览器中打开"
+            title="在浏览器中打开"
+            onClick={(e) => {
+              ticked(e.currentTarget);
+              openBrowser();
+            }}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9.5V12a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V6A1.5 1.5 0 0 1 4 4.5h2.5" />
+            </svg>
+          </button>
         </div>
       </div>
     </aside>
