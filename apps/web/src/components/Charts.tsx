@@ -6,6 +6,7 @@ interface SparkChartProps {
   className: string;
   label: string;
   values: number[];
+  sampleTime: number;
   detail: string;
   hidden?: boolean;
 }
@@ -36,27 +37,34 @@ function curve(values: number[]): { line: string; area: string } {
   };
 }
 
-export function SparkChart({ id, className, label, values, detail, hidden }: SparkChartProps) {
+export function SparkChart({
+  id,
+  className,
+  label,
+  values,
+  sampleTime,
+  detail,
+  hidden
+}: SparkChartProps) {
   const gRef = useRef<SVGGElement>(null);
-  const lastSampleRef = useRef<string>('');
+  const lastSampleRef = useRef<number>(0);
   const latest = values.length > 0 ? values[values.length - 1] : null;
   const countText = useCountUp(latest ?? 0, (v) => `${Math.round(v)}%`);
 
   const hasCurve = values.length >= 2;
   const paths = hasCurve ? curve(values.slice(-60)) : { line: '', area: '' };
-  const sig = `${values.length}:${values.length ? values[values.length - 1] : ''}`;
 
   useEffect(() => {
     const g = gRef.current;
     if (!g || !hasCurve || isReducedMotion()) return;
-    if (lastSampleRef.current === sig) return;
-    lastSampleRef.current = sig;
+    if (sampleTime === lastSampleRef.current) return;
+    lastSampleRef.current = sampleTime;
     g.style.transition = 'none';
     g.style.transform = `translateX(${STEP}px)`;
     g.getBoundingClientRect();
     g.style.transition = 'transform 2s linear';
     g.style.transform = 'translateX(0)';
-  }, [sig, hasCurve]);
+  }, [sampleTime, hasCurve]);
 
   if (hidden) return null;
 

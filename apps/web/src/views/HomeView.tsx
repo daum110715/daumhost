@@ -1,14 +1,23 @@
-import { useState } from 'react';
-import { SegmentedStrip, ticked, useCountUp, useSwapAnim } from '../anim';
+import { useEffect, useRef, useState } from 'react';
+import {
+  act,
+  SegmentedStrip,
+  ticked,
+  useCountUp,
+  useRelabelAnim,
+  useSwapAnim,
+  useUnfold
+} from '../anim';
 import { postAction } from '../api';
-import { formatAgo, formatBytesShort, formatClock, formatTook, formatUptime } from '../host';
 import { SparkChart } from '../components/Charts';
-import type { DaemonUiState } from '../types';
 import type { PageId } from '../components/Rail';
+import { formatAgo, formatBytesShort, formatClock, formatTook, formatUptime } from '../host';
+import type { DaemonUiState } from '../types';
 
 interface HomeViewProps {
   state: DaemonUiState;
   gone: boolean;
+  nowMs: number;
   onRefresh: (s?: DaemonUiState) => void;
   onNavigate: (page: PageId) => void;
   onOpenKept: (path: string, fromRect: DOMRect) => void;
@@ -17,17 +26,20 @@ interface HomeViewProps {
 const bytes = (n: number) =>
   n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
 
-export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: HomeViewProps) {
+export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept }: HomeViewProps) {
   const [openJobs, setOpenJobs] = useState<Set<number>>(() => new Set());
-  const [busyAction, setBusyAction] = useState(false);
+  const jobsSeenRef = useRef<Set<number> | null>(null);
+  const clipShownRef = useRef<string>('');
+  const clipFillRef = useRef<HTMLElement>(null);
 
   const t = state.tunnel;
-  const now = Date.now();
   const many = state.running.length;
   const j = many === 1 ? state.running[0] : null;
   const waiting = state.queued.length ? `，另有 ${state.queued.length} 个任务排队` : '';
   const mode = gone ? 'gone' : many ? 'busy' : t.state === 'up' ? 'idle' : t.state;
   const target = state.config.ssh.target + (state.config.ssh.port ? ` -p ${state.config.ssh.port}` : '');
+  const secs = t.retryAt ? Math.max(0, Math.ceil((t.retryAt - nowMs) / 1000)) : 0;
+  const tunnelMsg = t.message || t.error || '';
 
   const modeCopy: Record<string, [string, string, string]> = {
     gone: [
@@ -36,7 +48,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
       '托盘程序会在几秒内自动重启它。如果任务栏通知区域中也没有 daumhost，请双击桌面上的「daumhost」。'
     ],
     busy: j
-      ? ['执行中', j.what, `${formatClock(j.started)} 开始，已运行 ${formatTook(now - j.started)}${waiting}。`]
+      ? ['执行中', j.what, `${formatClock(j.started)} 开始，已运行 ${formatTook(nowMs - j.started)}${waiting}。`]
       : ['执行中', `正在执行 ${many} 个任务`, `各任务的进度见下方「运行中」${waiting}。`],
     idle: [
       '空闲',
@@ -47,12 +59,12 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
     retry: [
       '重连中',
       '无法连接服务器',
-      t.error || '网络中断，或这台电脑刚从睡眠中唤醒。daumhost 会自动重新连接。'
+      tunnelMsg || '网络中断，或这台电脑刚从睡眠中唤醒。daumhost 会自动重新连接。'
     ],
     auth: [
       '登录失败',
       '无法登录服务器',
-      `${t.error ? `${t.error}。` : ''}自动连接须使用无需密码的密钥登录：请在终端中运行 ssh ${target}，确认无需输入密码即可登录，然后单击「重新连接」。`
+      `${tunnelMsg ? `${tunnelMsg}。` : ''}自动连接须使用无需密码的密钥登录：请在终端中运行 ssh ${target}，确认无需输入密码即可登录，然后单击「重新连接」。`
     ],
     off: ['已暂停', '不接收任务', '隧道已关闭，服务器无法提交任务。单击「恢复接收任务」即可重新连接。'],
     unset: ['未配置', '尚未填写服务器', '在「设置 → 连接」中填写服务器的 SSH 地址后，daumhost 会自动连接。']
@@ -61,30 +73,47 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
   const [word, what, detail] = modeCopy[mode] ?? [mode, '', ''];
   const wordRef = useSwapAnim<HTMLHeadingElement>(word);
   const whatRef = useSwapAnim<HTMLParagraphElement>(what);
+  const toggleLabel = t.state === 'off' ? '恢复接收任务' : '暂停接收任务';
+  const toggleRef = useRelabelAnim<HTMLButtonElement>(toggleLabel);
 
   const totalToday = state.today.done + state.today.failed;
   const todayText = useCountUp(totalToday);
   const queueText = useCountUp(state.queued.length);
   const lastJob = state.jobs[0];
 
-  const progress = j?.total && j.total > 0 ? Math.max(0, Math.min(1, j.n / j.total)) : null;
+  const showRetryStrip = !gone && mode === 'retry';
+  const showJobStrip = Boolean(j?.total && j.total > 0);
+  const stripFill = showJobStrip && j?.total
+    ? Math.max(0, Math.min(1, j.n / j.total))
+    : showRetryStrip
+      ? (t.wait ? (secs * 1000) / t.wait : 0)
+      : null;
+  const stripWrapRef = useUnfold<HTMLDivElement>(showJobStrip || showRetryStrip);
+  const noticeRef = useUnfold<HTMLDivElement>(!gone && state.missing.length > 0);
 
   const activeAll = [
     ...state.running.map((x) => ({ ...x, queued: false, at: x.started })),
     ...state.queued.map((x) => ({ ...x, queued: true, started: x.at, n: 0, total: null as number | null }))
   ];
-
-  const cpuName = (state.machine?.cpuName || '')
-    .replace(/\s+/g, ' ')
-    .replace(/\(R\)|\(TM\)|CPU|Processor|\d+-Core/gi, '')
-    .trim();
-  const memSamples = state.machine?.mem ?? [];
-  const memLast = memSamples.length ? memSamples[memSamples.length - 1] : 0;
+  const activeSecRef = useUnfold<HTMLElement>(activeAll.length >= 2);
 
   const clip = state.clipboard;
+  const clipSecRef = useUnfold<HTMLElement>(Boolean(clip?.on));
   const clipGoing = clip?.going as { at: number; way: string; type: 'text' | 'image'; size: number; sent: number } | null;
   const clipWaiting = clip?.waiting as { type: 'text' | 'image'; size: number } | null;
   const clipLast = clip?.last as { ok: boolean; way: string; type: 'text' | 'image'; size: number; why?: string; at: number; again?: boolean } | null;
+
+  useEffect(() => {
+    const fillEl = clipFillRef.current;
+    const nowKey = clipGoing ? `${clipGoing.at}` : '';
+    if (fillEl && nowKey && nowKey !== clipShownRef.current) {
+      fillEl.style.transition = 'none';
+      fillEl.style.width = '0%';
+      void fillEl.offsetWidth;
+      fillEl.style.transition = '';
+    }
+    clipShownRef.current = nowKey;
+  }, [clipGoing?.at]);
 
   let clipLeft = '还没有同步过内容。在这台电脑上复制文字或图片，会同步到服务器的 ~/.daumhost/clipboard/。';
   let clipRight = '';
@@ -97,23 +126,29 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
     clipLeft = `等隧道连上后同步：${clipWaiting.type === 'image' ? '图片' : '文字'}，${bytes(clipWaiting.size)}`;
   } else if (clipLast) {
     clipWidth = 1;
-    clipLeft = clipLast.ok === false
-      ? `${clipLast.way === 'up' ? '同步到服务器' : '写入剪贴板'}失败：${clipLast.why ?? ''}`
-      : `${clipLast.way === 'up' ? '已同步到服务器' : '服务器已写入'}：${clipLast.type === 'image' ? '图片' : '文字'}，${bytes(clipLast.size)}`;
+    clipLeft =
+      clipLast.ok === false
+        ? `${clipLast.way === 'up' ? '同步到服务器' : '写入剪贴板'}失败：${clipLast.why ?? ''}`
+        : `${clipLast.way === 'up' ? '已同步到服务器' : '服务器已写入'}：${clipLast.type === 'image' ? '图片' : '文字'}，${bytes(clipLast.size)}`;
     clipRight = clipLast.ok === false && clipLast.again ? '15 秒后重试' : formatAgo(clipLast.at);
   }
 
-  const runAction = async (path: string, body?: unknown) => {
-    setBusyAction(true);
-    try {
-      const next = await postAction<DaemonUiState>(path, body);
-      onRefresh(next);
-    } catch {
-      // ignore transient error
-    } finally {
-      setBusyAction(false);
+  const cpuName = (state.machine?.cpuName || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\(R\)|\(TM\)|CPU|Processor|\d+-Core/gi, '')
+    .trim();
+  const memSamples = state.machine?.mem ?? [];
+  const memLast = memSamples.length ? memSamples[memSamples.length - 1] : 0;
+
+  const arrivedIds = new Set<number>();
+  if (jobsSeenRef.current) {
+    for (const job of state.jobs) {
+      if (!jobsSeenRef.current.has(job.id)) arrivedIds.add(job.id);
     }
-  };
+  }
+  useEffect(() => {
+    jobsSeenRef.current = new Set(state.jobs.map((job) => job.id));
+  }, [state.jobs]);
 
   const toggleJob = (id: number) => {
     setOpenJobs((prev) => {
@@ -123,12 +158,6 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
       return next;
     });
   };
-
-  const missingText = state.missing.length
-    ? state.config.ssh.target
-      ? '还有工作区配置未完成，填写后即可接收任务。'
-      : '尚未填写服务器 SSH 地址，填写后会自动连接。'
-    : '';
 
   return (
     <section className="page" id="page-home">
@@ -148,40 +177,61 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
             id="reconnect"
             hidden={gone || !['retry', 'auth', 'connecting'].includes(t.state)}
             className={t.state === 'auth' ? 'primary' : undefined}
-            disabled={busyAction}
-            onClick={() => void runAction('/reconnect')}
+            onClick={(e) => {
+              const btn = e.currentTarget;
+              void act(btn, async () => {
+                const next = await postAction<DaemonUiState>('/reconnect');
+                onRefresh(next);
+              });
+            }}
           >
             重新连接
           </button>
           <button
             type="button"
             id="toggle"
+            ref={toggleRef}
             hidden={gone}
             className={t.state === 'off' ? 'primary' : undefined}
-            disabled={busyAction}
-            onClick={() => void runAction(t.state === 'off' ? '/resume' : '/pause')}
+            onClick={(e) => {
+              const btn = e.currentTarget;
+              void act(
+                btn,
+                async () => {
+                  const next = await postAction<DaemonUiState>(t.state === 'off' ? '/resume' : '/pause');
+                  onRefresh(next);
+                },
+                false
+              );
+            }}
           >
-            {t.state === 'off' ? '恢复接收任务' : '暂停接收任务'}
+            {toggleLabel}
           </button>
         </div>
 
-        <div className="strip-wrap" id="strip-wrap" hidden={progress == null}>
-          <SegmentedStrip id="strip" fill={progress} segs={48} />
+        <div className="strip-wrap" id="strip-wrap" ref={stripWrapRef} hidden>
+          <SegmentedStrip id="strip" fill={stripFill} segs={48} />
           <div className="strip-meta">
             <span id="strip-left">
-              {j && j.total ? `${j.n} / ${j.total}，${Math.floor((j.n / j.total) * 100)}%` : ''}
+              {showJobStrip && j?.total
+                ? `${j.n} / ${j.total}，${Math.floor((j.n / j.total) * 100)}%`
+                : showRetryStrip
+                  ? `${secs} 秒后重新连接`
+                  : ''}
             </span>
             <span id="strip-right">
-              {j && j.total && j.n
-                ? `预计还需 ${formatTook(((j.total - j.n) * (now - j.started)) / j.n)}`
+              {showJobStrip && j?.total && j.n
+                ? `预计还需 ${formatTook(((j.total - j.n) * (nowMs - j.started)) / j.n)}`
                 : ''}
             </span>
           </div>
         </div>
       </div>
 
-      <div className="notice" id="notice" hidden={!state.missing.length}>
-        <p id="notice-text">{missingText}</p>
+      <div className="notice" id="notice" ref={noticeRef} hidden>
+        <p id="notice-text">
+          {`设置尚不完整，缺少${state.missing.join('、')}。补全之前，相关任务无法运行。`}
+        </p>
         <button
           type="button"
           id="notice-go"
@@ -217,7 +267,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
         </div>
         <div className="figure">
           <span>隧道</span>
-          <b id="f-tunnel">{!gone && t.state === 'up' && t.since ? formatUptime(now - t.since) : '—'}</b>
+          <b id="f-tunnel">{!gone && t.state === 'up' && t.since ? formatUptime(nowMs - t.since) : '—'}</b>
           <small id="f-tunnel-sub">
             {!gone && t.state === 'up'
               ? `服务器端口 ${t.port ?? ''}`
@@ -234,7 +284,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
         </div>
       </div>
 
-      <section className="block" id="active-sec" hidden={activeAll.length < 2}>
+      <section className="block" id="active-sec" ref={activeSecRef} hidden>
         <div className="block-head">
           <h3>运行中</h3>
           <span className="sub-line" id="active-sub">
@@ -256,10 +306,10 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
                 </span>
                 <span className="took num">
                   {x.queued
-                    ? `已等待 ${formatTook(now - x.at)}`
+                    ? `已等待 ${formatTook(nowMs - x.at)}`
                     : x.total && x.total > 0
-                      ? `${x.n} / ${x.total}，已运行 ${formatTook(now - x.started)}`
-                      : `已运行 ${formatTook(now - x.started)}`}
+                      ? `${x.n} / ${x.total}，已运行 ${formatTook(nowMs - x.started)}`
+                      : `已运行 ${formatTook(nowMs - x.started)}`}
                 </span>
                 <span className={`tag ${x.queued ? 'wait' : 'run'}`}>
                   {x.queued ? '排队中' : '运行中'}
@@ -270,7 +320,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
         </div>
       </section>
 
-      <section className="block" id="clip-sec" hidden={!clip?.on}>
+      <section className="block" id="clip-sec" ref={clipSecRef} hidden>
         <div className="block-head">
           <h3>剪贴板</h3>
           <span className="sub-line">与服务器同步</span>
@@ -279,7 +329,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
           className={`clip-bar${clipGoing ? ' going' : clipWaiting ? ' wait' : clipLast?.ok === false ? ' bad' : ''}`}
           id="clip-bar"
         >
-          <i id="clip-fill" style={{ width: `${clipWidth * 100}%` }} />
+          <i id="clip-fill" ref={clipFillRef} style={{ width: `${clipWidth * 100}%` }} />
         </div>
         <div className="strip-meta">
           <span id="clip-left">{clipLeft}</span>
@@ -311,14 +361,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
                     正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。
                   </small>
                 </span>
-                <input
-                  type="checkbox"
-                  id="elevate"
-                  role="switch"
-                  checked
-                  disabled
-                  readOnly
-                />
+                <input type="checkbox" id="elevate" role="switch" checked disabled readOnly />
               </label>
             </div>
           )}
@@ -328,6 +371,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
               className="c-cpu"
               label="处理器"
               values={state.machine?.cpu ?? []}
+              sampleTime={state.machine?.t ?? 0}
               detail={cpuName}
             />
             <SparkChart
@@ -335,6 +379,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
               className="c-mem"
               label="内存"
               values={state.machine?.mem ?? []}
+              sampleTime={state.machine?.t ?? 0}
               detail={`已用 ${formatBytesShort(((state.machine?.memTotal ?? 0) * memLast) / 100)}`}
             />
             <SparkChart
@@ -342,6 +387,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
               className="c-gpu"
               label="显卡"
               values={state.machine?.gpu ?? []}
+              sampleTime={state.machine?.t ?? 0}
               detail={state.machine?.gpuName ?? ''}
               hidden={!state.machine?.gpu || state.machine.gpu.length === 0}
             />
@@ -361,13 +407,19 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
             {state.jobs.map((job) => {
               const isOpen = openJobs.has(job.id);
               const kept = job.paths?.length ? job.paths : null;
+              const arrived = arrivedIds.has(job.id);
               return (
-                <li key={job.id}>
+                <li key={job.id} className={arrived ? 'arrive' : undefined}>
                   <div
                     className="job"
                     tabIndex={0}
                     role="button"
                     aria-expanded={isOpen}
+                    style={
+                      arrived
+                        ? ({ '--flash': job.ok ? 'var(--ok)' : 'var(--bad)' } as React.CSSProperties)
+                        : undefined
+                    }
                     onClick={() => toggleJob(job.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {

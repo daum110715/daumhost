@@ -52,12 +52,19 @@ export function installPressSpring(): () => void {
   };
 }
 
+const tickTimers = new WeakMap<HTMLElement, number>();
+
 export function ticked(button: HTMLElement | null): void {
   if (!button || isReducedMotion()) return;
   button.classList.remove('ticked');
   void button.offsetWidth;
   button.classList.add('ticked');
-  window.setTimeout(() => button.classList.remove('ticked'), 1100);
+  const prev = tickTimers.get(button);
+  if (prev != null) window.clearTimeout(prev);
+  tickTimers.set(
+    button,
+    window.setTimeout(() => button.classList.remove('ticked'), 1100)
+  );
 }
 
 export function shook(node: HTMLElement | null): void {
@@ -73,6 +80,26 @@ export function shook(node: HTMLElement | null): void {
     ],
     { duration: 440, easing: 'ease-out' }
   );
+}
+
+export async function act(
+  button: HTMLElement | null,
+  run: () => Promise<boolean | void>,
+  tick = true
+): Promise<boolean> {
+  if (!button || button.classList.contains('pending')) return false;
+  const slow = window.setTimeout(() => button.classList.add('pending'), 150);
+  let ok = false;
+  try {
+    ok = (await run()) !== false;
+  } catch {
+    ok = false;
+  }
+  window.clearTimeout(slow);
+  button.classList.remove('pending');
+  if (!ok) shook(button);
+  else if (tick) ticked(button);
+  return ok;
 }
 
 export function drawRailIcon(svg: SVGSVGElement | null): void {
@@ -99,15 +126,23 @@ export function drawRailIcon(svg: SVGSVGElement | null): void {
   });
 }
 
-export function useCountUp(to: number, fmt: (v: number) => string = (v) => String(Math.round(v))): string {
-  const [text, setText] = useState(() => fmt(to));
-  const curRef = useRef<number>(to);
+export function useCountUp(
+  to: number,
+  fmt: (v: number) => string = (v) => String(Math.round(v))
+): string {
+  const fmtRef = useRef(fmt);
+  fmtRef.current = fmt;
+  const [text, setText] = useState(() => fmt(0));
+  const curRef = useRef<number>(0);
+  const toRef = useRef<number>(Number.NaN);
 
   useEffect(() => {
+    if (toRef.current === to) return;
+    toRef.current = to;
     const from = curRef.current;
     if (from === to || isReducedMotion()) {
       curRef.current = to;
-      setText(fmt(to));
+      setText(fmtRef.current(to));
       return;
     }
     const t0 = performance.now();
@@ -116,12 +151,12 @@ export function useCountUp(to: number, fmt: (v: number) => string = (v) => Strin
       const p = Math.min(1, (now - t0) / 700);
       const val = from + (to - from) * (1 - (1 - p) ** 3);
       curRef.current = val;
-      setText(fmt(val));
+      setText(fmtRef.current(val));
       if (p < 1) raf = requestAnimationFrame(step);
     };
     raf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf);
-  }, [to, fmt]);
+  }, [to]);
 
   return text;
 }
@@ -145,33 +180,97 @@ export function useSwapAnim<T extends HTMLElement>(value: string) {
   return ref;
 }
 
-export function useCollapse(node: HTMLElement | null): Promise<void> {
-  if (!node || isReducedMotion()) return Promise.resolve();
+export function useRelabelAnim<T extends HTMLElement>(text: string) {
+  const ref = useRef<T>(null);
+  const prevRef = useRef<string>(text);
+  useEffect(() => {
+    const el = ref.current;
+    const was = prevRef.current;
+    prevRef.current = text;
+    if (!el || was === text || !was || isReducedMotion()) return;
+    el.animate(
+      [{ webkitTextFillColor: 'transparent' }, { webkitTextFillColor: 'currentcolor' }],
+      { duration: 380, easing: OUT }
+    );
+  }, [text]);
+  return ref;
+}
+
+function heightsKeyframes(node: HTMLElement): Keyframe[] {
   const cs = getComputedStyle(node);
-  const anim = node.animate(
-    [
-      {
-        height: `${node.offsetHeight}px`,
-        opacity: 1,
-        paddingTop: cs.paddingTop,
-        paddingBottom: cs.paddingBottom,
-        marginTop: cs.marginTop,
-        marginBottom: cs.marginBottom,
-        overflow: 'hidden'
-      },
-      {
-        height: '0px',
-        opacity: 0,
-        paddingTop: '0px',
-        paddingBottom: '0px',
-        marginTop: '0px',
-        marginBottom: '0px',
-        overflow: 'hidden'
-      }
-    ],
-    { duration: 340, easing: OUT, fill: 'forwards' }
-  );
-  return anim.finished.then(() => undefined).catch(() => undefined);
+  return [
+    {
+      height: `${node.offsetHeight}px`,
+      opacity: 1,
+      paddingTop: cs.paddingTop,
+      paddingBottom: cs.paddingBottom,
+      marginTop: cs.marginTop,
+      marginBottom: cs.marginBottom,
+      overflow: 'hidden'
+    },
+    {
+      height: '0px',
+      opacity: 0,
+      paddingTop: '0px',
+      paddingBottom: '0px',
+      marginTop: '0px',
+      marginBottom: '0px',
+      overflow: 'hidden'
+    }
+  ];
+}
+
+export function startCollapse(node: HTMLElement | null): {
+  finished: Promise<void>;
+  cancel: () => void;
+} {
+  if (!node || isReducedMotion()) {
+    return { finished: Promise.resolve(), cancel: () => {} };
+  }
+  const anim = node.animate(heightsKeyframes(node), {
+    duration: 340,
+    easing: OUT,
+    fill: 'forwards'
+  });
+  return {
+    finished: anim.finished.then(() => undefined).catch(() => undefined),
+    cancel: () => anim.cancel()
+  };
+}
+
+export function useUnfold<T extends HTMLElement>(on: boolean) {
+  const ref = useRef<T>(null);
+  const wantRef = useRef<boolean | null>(null);
+
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    if (wantRef.current === null) {
+      wantRef.current = on;
+      node.hidden = !on;
+      return;
+    }
+    if (wantRef.current === on) return;
+    wantRef.current = on;
+    for (const a of node.getAnimations()) a.cancel();
+    if (isReducedMotion()) {
+      node.hidden = !on;
+      return;
+    }
+    node.hidden = false;
+    const [full, none] = heightsKeyframes(node);
+    const a = node.animate(on ? [none, full] : [full, none], {
+      duration: on ? 420 : 320,
+      easing: OUT
+    });
+    if (!on) {
+      a.onfinish = () => {
+        if (wantRef.current === false) node.hidden = true;
+      };
+    }
+  }, [on]);
+
+  return ref;
 }
 
 interface SegmentedStripProps {
@@ -187,7 +286,7 @@ export function SegmentedStrip({ id, className = 'strip', fill, segs = 48 }: Seg
   return (
     <div
       id={id}
-      className={`${className}${clamped == null ? ' indet' : ''}`}
+      className={className}
       style={{ '--segs': segs } as React.CSSProperties}
       hidden={fill == null}
     >
@@ -242,7 +341,16 @@ export function SegControl<T extends string>({ id, value, options, onChange }: S
   useLayoutEffect(syncKnob, [value, options.length]);
   useEffect(() => {
     window.addEventListener('resize', syncKnob);
-    return () => window.removeEventListener('resize', syncKnob);
+    const group = groupRef.current;
+    let ro: ResizeObserver | null = null;
+    if (group && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncKnob);
+      ro.observe(group);
+    }
+    return () => {
+      window.removeEventListener('resize', syncKnob);
+      ro?.disconnect();
+    };
   }, [value]);
 
   return (
@@ -261,18 +369,4 @@ export function SegControl<T extends string>({ id, value, options, onChange }: S
       ))}
     </span>
   );
-}
-
-export function formatDay(ts?: number | null): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-export function formatStamp(ts?: number | null): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }

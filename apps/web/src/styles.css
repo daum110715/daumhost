@@ -367,6 +367,7 @@
         outline-offset: 3px;
       }
       input[type='text'],
+      input[type='password'],
       textarea {
         width: 100%;
         padding: 7px 11px;
@@ -396,6 +397,7 @@
         resize: vertical;
       }
       input[type='text']:focus,
+      input[type='password']:focus,
       textarea:focus {
         border-color: var(--violet);
         box-shadow: 0 0 0 3px color-mix(in srgb, var(--violet) 18%, transparent);
@@ -1750,6 +1752,12 @@
       .k-shell {
         --tag: var(--bad);
       }
+      .k-update {
+        --tag: var(--violet);
+      }
+      .k-relay {
+        --tag: var(--ok);
+      }
       .ln.raw i {
         visibility: hidden;
       }
@@ -1907,7 +1915,8 @@
         border-left: 2px solid var(--line);
         margin-bottom: 14px;
       }
-      .wsc .switch-field {
+      .wsc .switch-field,
+      #page-connection .switch-field {
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -1916,7 +1925,8 @@
         color: var(--ink-2);
         cursor: pointer;
       }
-      .wsc .switch-field small {
+      .wsc .switch-field small,
+      #page-connection .switch-field small {
         display: block;
         font-size: 12px;
         color: var(--ink-3);

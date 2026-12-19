@@ -24,6 +24,8 @@ export default defineConfig({
       '/rest-on': 'http://127.0.0.1:7799',
       '/rest-off': 'http://127.0.0.1:7799',
       '/reveal': 'http://127.0.0.1:7799',
+      '/relay': 'http://127.0.0.1:7799',
+      '/update': 'http://127.0.0.1:7799',
       '/quit': 'http://127.0.0.1:7799'
     }
   },

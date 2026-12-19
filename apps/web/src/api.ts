@@ -38,9 +38,20 @@ export async function postAction<T = DaemonUiState>(
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      data = {};
+    }
+  }
   if (!res.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    if (res.status === 403 && sensitive) {
+      throw new Error('daumhost 拒绝了这个请求：窗口的授权已失效，请重新打开窗口后再试');
+    }
+    const errMsg = typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
+    throw new Error(errMsg);
   }
   return data as T;
 }
@@ -55,19 +66,4 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
-}
-
-export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(1)}s`;
-  const m = Math.floor(s / 60);
-  const rem = Math.round(s % 60);
-  return `${m}m ${rem}s`;
-}
-
-export function formatTime(ts: number): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  return d.toLocaleTimeString('zh-CN', { hour12: false });
 }
