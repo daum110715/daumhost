@@ -162,8 +162,13 @@ fn resolve_default_data_dir(cwd: &std::path::Path) -> PathBuf {
 
 fn maybe_migrate_legacy_config(data_dir: &std::path::Path) {
     let target = data_dir.join("config.json");
+    let mut existing_device_id: Option<String> = None;
     if target.exists() {
-        return;
+        let existing = daumhost_core::config::AppConfig::load(&target);
+        if !existing.ssh.target.trim().is_empty() || !existing.workspaces.is_empty() {
+            return;
+        }
+        existing_device_id = existing.device_id;
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
@@ -191,8 +196,15 @@ fn maybe_migrate_legacy_config(data_dir: &std::path::Path) {
     }
     for src in candidates {
         if src.exists() {
+            let mut migrated = daumhost_core::config::AppConfig::load(&src);
+            if migrated.ssh.target.trim().is_empty() && migrated.workspaces.is_empty() {
+                continue;
+            }
+            if migrated.device_id.is_none() {
+                migrated.device_id = existing_device_id.clone();
+            }
             let _ = std::fs::create_dir_all(data_dir);
-            match std::fs::copy(&src, &target) {
+            match migrated.save(&target) {
                 Ok(_) => {
                     tracing::info!(
                         "migrated legacy v0.8.x config from {} to {}",

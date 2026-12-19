@@ -840,10 +840,14 @@ async fn post_update_restart(State(st): State<UiState>, headers: HeaderMap) -> R
             // Desktop shell supervisor watches for exit code 42 and respawns updated daumhostd
             std::process::exit(42);
         } else {
-            let _ = std::process::Command::new(&target_exe)
-                .args(&args)
-                .env("DAUMHOST_RESTART_DELAY_MS", "400")
-                .spawn();
+            let mut cmd = std::process::Command::new(&target_exe);
+            cmd.args(&args).env("DAUMHOST_RESTART_DELAY_MS", "400");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let _ = cmd.spawn();
             std::process::exit(0);
         }
     });

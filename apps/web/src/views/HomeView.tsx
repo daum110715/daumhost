@@ -19,7 +19,6 @@ const bytes = (n: number) =>
 
 export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: HomeViewProps) {
   const [openJobs, setOpenJobs] = useState<Set<number>>(() => new Set());
-  const [elevateError, setElevateError] = useState('');
   const [busyAction, setBusyAction] = useState(false);
 
   const t = state.tunnel;
@@ -300,7 +299,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
           </span>
         </div>
         <div className="panel">
-          {state.platform === 'win32' && (
+          {state.platform === 'win32' && state.elevate.admin && (
             <div className="machine-row" id="admin">
               <label>
                 <span className="text">
@@ -309,33 +308,16 @@ export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: Hom
                     id="elevate-hint"
                     style={{ display: 'block', fontSize: '12.5px', color: 'var(--ink-3)' }}
                   >
-                    {state.elevate.admin
-                      ? `正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。${state.elevate.on ? '' : '下次打开时将不再申请管理员权限。'}`
-                      : '打开 daumhost 时不申请管理员权限，当前以普通权限运行。'}
-                  </small>
-                  <small
-                    className="err"
-                    id="elevate-error"
-                    role="alert"
-                    style={{ display: 'block', fontSize: '12.5px' }}
-                  >
-                    {elevateError}
+                    正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。
                   </small>
                 </span>
                 <input
                   type="checkbox"
                   id="elevate"
                   role="switch"
-                  checked={state.elevate.on}
-                  onChange={async (e) => {
-                    setElevateError('');
-                    try {
-                      const next = await postAction<DaemonUiState>('/elevate', { on: e.target.checked });
-                      onRefresh(next);
-                    } catch (err) {
-                      setElevateError(err instanceof Error ? err.message : '当前版本不支持运行时提权切换');
-                    }
-                  }}
+                  checked
+                  disabled
+                  readOnly
                 />
               </label>
             </div>

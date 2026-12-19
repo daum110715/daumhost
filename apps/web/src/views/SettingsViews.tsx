@@ -63,6 +63,13 @@ export function ConnectionView({ state, page, onNavigate, onRefresh }: SettingsS
   ]);
 
   const saveSsh = async (next: { target: string; port: string; via: string }) => {
+    if (
+      next.target === state.config.ssh.target &&
+      next.port === state.config.ssh.port &&
+      next.via === state.config.ssh.via
+    ) {
+      return;
+    }
     try {
       const updated = await postAction<DaemonUiState>('/config', {
         ssh: next,
@@ -79,6 +86,13 @@ export function ConnectionView({ state, page, onNavigate, onRefresh }: SettingsS
   };
 
   const saveRelay = async (nextRelay: typeof state.config.relay) => {
+    if (
+      nextRelay.enabled === state.config.relay.enabled &&
+      nextRelay.url === state.config.relay.url &&
+      nextRelay.token === state.config.relay.token
+    ) {
+      return;
+    }
     try {
       const updated = await postAction<DaemonUiState>('/config', {
         ssh: state.config.ssh,

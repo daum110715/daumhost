@@ -42,9 +42,12 @@ unsafe extern "system" fn frame_subclass_proc(
     id: usize,
     ref_data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::Shell::DefSubclassProc;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, IsZoomed, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, WM_NCCALCSIZE,
+        GetSystemMetrics, GetWindowRect, IsZoomed, NCCALCSIZE_PARAMS, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SM_CXFRAME,
+        SM_CXPADDEDBORDER, SM_CYFRAME, WM_NCCALCSIZE, WM_NCHITTEST,
     };
 
     if msg == WM_NCCALCSIZE && wparam != 0 {
@@ -59,6 +62,50 @@ unsafe extern "system" fn frame_subclass_proc(
         p.rgrc[0].top = top + pad;
         let _ = (id, ref_data);
         return ret;
+    }
+    if msg == WM_NCHITTEST && IsZoomed(hwnd) == 0 {
+        let hit = DefSubclassProc(hwnd, msg, wparam, lparam);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) != 0 {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let bx = (GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)).max(6);
+            let by = (GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)).max(6);
+            let left = x < rect.left + bx;
+            let right = x >= rect.right - bx;
+            let top = y < rect.top + by;
+            let bottom = y >= rect.bottom - by;
+            if top && left {
+                return HTTOPLEFT as isize;
+            }
+            if top && right {
+                return HTTOPRIGHT as isize;
+            }
+            if bottom && left {
+                return HTBOTTOMLEFT as isize;
+            }
+            if bottom && right {
+                return HTBOTTOMRIGHT as isize;
+            }
+            if top {
+                return HTTOP as isize;
+            }
+            if bottom {
+                return HTBOTTOM as isize;
+            }
+            if left {
+                return HTLEFT as isize;
+            }
+            if right {
+                return HTRIGHT as isize;
+            }
+        }
+        return hit;
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
@@ -208,11 +255,15 @@ fn resolve_daemon_binary() -> PathBuf {
 
 fn spawn_daemon_process(port: u16) -> Option<Child> {
     let bin = resolve_daemon_binary();
-    let child = Command::new(&bin)
-        .env("DAUMHOST_SUPERVISED", "1")
-        .spawn()
-        .ok()?;
-    wait_for_daemon(port, 40);
+    let mut cmd = Command::new(&bin);
+    cmd.env("DAUMHOST_SUPERVISED", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let child = cmd.spawn().ok()?;
+    wait_for_daemon(port, 80);
     Some(child)
 }
 
@@ -272,6 +323,8 @@ fn main() {
 
             if let Some(win) = app.get_webview_window("main") {
                 clamp_initial_height(&win);
+                #[cfg(not(windows))]
+                let _ = win.set_decorations(false);
                 install_native_frameless_subclass(&win);
                 apply_dwm_frame_specs(&win, false, "e6d9e7");
                 if let Ok(parsed) = ui_url.parse() {

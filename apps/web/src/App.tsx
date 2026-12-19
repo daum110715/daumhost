@@ -45,10 +45,35 @@ const MODE_LABELS: Record<string, string> = {
   unset: '未配置'
 };
 
+const PAGE_LIST: PageId[] = [
+  'home',
+  'gallery',
+  'feed',
+  'connection',
+  'workspaces',
+  'access',
+  'machine',
+  'about'
+];
+
+function initialPage(): PageId {
+  const h = window.location.hash.slice(1);
+  if (h === 'settings') return 'connection';
+  if (PAGE_LIST.includes(h as PageId)) return h as PageId;
+  try {
+    const saved = localStorage.getItem('daumhost-page');
+    if (saved && PAGE_LIST.includes(saved as PageId)) return saved as PageId;
+  } catch {
+    // ignore storage errors
+  }
+  return 'home';
+}
+
 export function App() {
   const [state, setState] = useState<DaemonUiState | null>(null);
   const [gone, setGone] = useState(false);
-  const [page, setPage] = useState<PageId>('home');
+  const [page, setPage] = useState<PageId>(initialPage);
+  const mainRef = useRef<HTMLElement>(null);
   const [feed, setFeed] = useState<FeedLine[]>([]);
   const [shellError, setShellError] = useState('');
   const [wsError, setWsError] = useState('');
@@ -64,6 +89,53 @@ export function App() {
   const bootRef = useRef<string | null>(null);
 
   useEffect(() => installPressSpring(), []);
+
+  useEffect(() => {
+    const onFocus = () => document.documentElement.classList.remove('inactive');
+    const onBlur = () => document.documentElement.classList.add('inactive');
+    const onDragDrop = (e: Event) => {
+      if (!(e.target as HTMLElement | null)?.closest?.('input, textarea')) e.preventDefault();
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      if (!framed) return;
+      if (!(e.target as HTMLElement | null)?.closest?.('input, textarea') && !String(window.getSelection())) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('dragover', onDragDrop);
+    window.addEventListener('drop', onDragDrop);
+    window.addEventListener('contextmenu', onContextMenu);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('dragover', onDragDrop);
+      window.removeEventListener('drop', onDragDrop);
+      window.removeEventListener('contextmenu', onContextMenu);
+    };
+  }, [framed]);
+
+  useEffect(() => {
+    document.body.dataset.page = page;
+    try {
+      localStorage.setItem('daumhost-page', page);
+    } catch {
+      // ignore storage errors
+    }
+    window.history.replaceState(null, '', page === 'home' ? window.location.pathname : `#${page}`);
+    const main = mainRef.current;
+    if (main) {
+      main.scrollTop = 0;
+      document.documentElement.classList.remove('scrolled');
+      const sec = main.querySelector<HTMLElement>('.page');
+      if (sec && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        sec.classList.remove('enter');
+        void sec.offsetWidth;
+        sec.classList.add('enter');
+      }
+    }
+  }, [page]);
 
   const applyState = useCallback((next: DaemonUiState) => {
     if (bootRef.current == null) {
@@ -284,7 +356,14 @@ export function App() {
           gaugePercent={gaugePercent}
         />
 
-        <main className="main" id="main">
+        <main
+          className="main"
+          id="main"
+          ref={mainRef}
+          onScroll={(e) => {
+            document.documentElement.classList.toggle('scrolled', e.currentTarget.scrollTop > 2);
+          }}
+        >
           {!state ? (
             <section className="page">
               <div className="state">

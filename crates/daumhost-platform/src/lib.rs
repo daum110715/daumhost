@@ -144,7 +144,9 @@ impl PlatformAdapter for NativePlatform {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             std::process::Command::new("powershell.exe")
+                .creation_flags(0x0800_0000)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -168,6 +170,8 @@ impl PlatformAdapter for NativePlatform {
         output: mpsc::UnboundedSender<String>,
     ) -> ProcessResult {
         let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         cmd.args(args)
             .current_dir(cwd)
             .envs(env)
@@ -358,7 +362,9 @@ impl PlatformAdapter for NativePlatform {
         #[cfg(windows)]
         {
             let script = "Add-Type -Name Here -Namespace Daumhost -MemberDefinition '[StructLayout(LayoutKind.Sequential)] struct Last { public uint size; public uint time; } [DllImport(\"user32.dll\")] static extern bool GetLastInputInfo(ref Last l); [DllImport(\"kernel32.dll\")] static extern uint GetTickCount(); public static uint Idle() { var l = new Last { size = 8 }; GetLastInputInfo(ref l); return unchecked(GetTickCount() - l.time) / 1000; }'\n[Daumhost.Here]::Idle()";
-            let out = Command::new("powershell.exe")
+            let mut cmd = Command::new("powershell.exe");
+            cmd.creation_flags(0x0800_0000);
+            let out = cmd
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .output()
                 .await
@@ -379,7 +385,9 @@ impl PlatformAdapter for NativePlatform {
         #[cfg(windows)]
         {
             let script = "Add-Type -Name Here -Namespace Daumhost -MemberDefinition '[DllImport(\"user32.dll\")] static extern bool PostMessage(IntPtr w, uint m, IntPtr wp, IntPtr lp); public static void ScreenOff() { PostMessage((IntPtr)0xffff, 0x0112, (IntPtr)0xF170, (IntPtr)2); }'\n[Daumhost.Here]::ScreenOff()";
-            let status = Command::new("powershell.exe")
+            let mut cmd = Command::new("powershell.exe");
+            cmd.creation_flags(0x0800_0000);
+            let status = cmd
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .status()
                 .await
@@ -399,7 +407,9 @@ impl PlatformAdapter for NativePlatform {
     async fn hibernate(&self) -> CoreResult<()> {
         #[cfg(windows)]
         {
-            let status = Command::new("shutdown.exe")
+            let mut cmd = Command::new("shutdown.exe");
+            cmd.creation_flags(0x0800_0000);
+            let status = cmd
                 .args(["/h"])
                 .status()
                 .await
@@ -424,7 +434,9 @@ impl PlatformAdapter for NativePlatform {
     async fn set_clipboard_text(&self, text: &str) -> CoreResult<()> {
         #[cfg(windows)]
         {
-            let mut child = Command::new("clip.exe")
+            let mut cmd = Command::new("clip.exe");
+            cmd.creation_flags(0x0800_0000);
+            let mut child = cmd
                 .stdin(Stdio::piped())
                 .spawn()
                 .map_err(|e| CoreError::Internal(e.to_string()))?;
@@ -493,7 +505,9 @@ async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     if let Some(p) = pid {
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill.exe")
+            let mut cmd = Command::new("taskkill.exe");
+            cmd.creation_flags(0x0800_0000);
+            let _ = cmd
                 .args(["/PID", &p.to_string(), "/T", "/F"])
                 .status()
                 .await;

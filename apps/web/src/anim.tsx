@@ -183,9 +183,14 @@ interface SegmentedStripProps {
 
 export function SegmentedStrip({ id, className = 'strip', fill, segs = 48 }: SegmentedStripProps) {
   const clamped = fill != null ? Math.max(0, Math.min(1, fill)) : null;
-  const lit = clamped != null ? Math.round(clamped * segs) : -1;
+  const lit = clamped != null ? Math.floor(clamped * segs) : -1;
   return (
-    <div id={id} className={`${className}${clamped == null ? ' indet' : ''}`}>
+    <div
+      id={id}
+      className={`${className}${clamped == null ? ' indet' : ''}`}
+      style={{ '--segs': segs } as React.CSSProperties}
+      hidden={fill == null}
+    >
       {Array.from({ length: segs }, (_, i) => (
         <i key={i} className={clamped != null && i < lit ? 'on' : undefined} />
       ))}
