@@ -1634,7 +1634,9 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                save_window_place(window);
+                if let Some(wv) = window.app_handle().get_webview_window("main") {
+                    save_window_place(&wv);
+                }
                 let _ = window.hide();
                 api.prevent_close();
             }
