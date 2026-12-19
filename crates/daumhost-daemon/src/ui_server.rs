@@ -971,13 +971,15 @@ async fn post_update_restart(State(st): State<UiState>, headers: HeaderMap) -> R
     } else {
         std::env::current_exe().unwrap_or(updated_bin)
     };
+    let desktop_updated = st.app.runtime.read().unwrap().desktop_updated;
+    let exit_code = if desktop_updated { 43 } else { 42 };
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
         if supervised {
-            // Desktop shell supervisor watches for exit code 42 and respawns updated daumhostd
-            std::process::exit(42);
+            // 42: respawn daumhostd only; 43: relaunch updated daumhost-desktop (and daumhostd)
+            std::process::exit(exit_code);
         } else {
             let mut cmd = std::process::Command::new(&target_exe);
             cmd.args(&args).env("DAUMHOST_RESTART_DELAY_MS", "400");

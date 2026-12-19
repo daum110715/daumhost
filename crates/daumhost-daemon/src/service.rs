@@ -196,6 +196,7 @@ pub struct RuntimeState {
     pub clip_seq: u64,
     pub telemetry_started: bool,
     pub tray_again: bool,
+    pub desktop_updated: bool,
 }
 
 pub struct DaemonApp {
@@ -345,6 +346,7 @@ impl DaemonApp {
                 clip_seq: 0,
                 telemetry_started: false,
                 tray_again: false,
+                desktop_updated: false,
             }),
             sse_tx,
             self_ref: OnceLock::new(),
@@ -846,6 +848,44 @@ impl DaemonApp {
 
         match outcome {
             Ok(res) => {
+                let mut desktop_updated = false;
+                if !res.rolled_back {
+                    let desktop_rel = if cfg!(windows) {
+                        "daumhost-desktop.exe"
+                    } else {
+                        "daumhost-desktop"
+                    };
+                    if res.files_updated.iter().any(|f| f == desktop_rel) {
+                        if let Ok(desktop_env) = std::env::var("DAUMHOST_DESKTOP_EXE") {
+                            let trimmed = desktop_env.trim();
+                            let desktop_dst = PathBuf::from(trimmed);
+                            let desktop_src = install_dir.join(desktop_rel);
+                            if !trimmed.is_empty() && desktop_src.exists() {
+                                if same_path(&desktop_dst, &desktop_src) {
+                                    desktop_updated = true;
+                                } else {
+                                    let bak_dir = self.data_dir.join("update-backup");
+                                    let _ = fs::create_dir_all(&bak_dir);
+                                    if desktop_dst.exists() {
+                                        let _ = fs::copy(&desktop_dst, bak_dir.join("desktop.bak"));
+                                    }
+                                    match daumhost_core::update::replace_file_atomic(
+                                        &desktop_src,
+                                        &desktop_dst,
+                                    ) {
+                                        Ok(()) => {
+                                            desktop_updated = true;
+                                            self.note("update", "桌面客户端已原地更新，重启后生效");
+                                        }
+                                        Err(e) => {
+                                            self.note("update", &format!("原地更新桌面客户端失败：{e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let rb = has_rollback_backup(&self.data_dir);
                 {
                     let mut rt = self.runtime.write().unwrap();
@@ -856,6 +896,7 @@ impl DaemonApp {
                     if !res.rolled_back {
                         rt.update.available = None;
                         rt.tray_again = true;
+                        rt.desktop_updated = desktop_updated;
                     }
                 }
                 self.note("update", &res.message);
@@ -882,12 +923,30 @@ impl DaemonApp {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root_dir.clone());
         let from_ver = rollback_last_update(&install_dir, &self.data_dir)?;
+        let mut desktop_restored = false;
+        let desktop_bak = self.data_dir.join("update-backup").join("desktop.bak");
+        if desktop_bak.exists() {
+            if let Ok(desktop_env) = std::env::var("DAUMHOST_DESKTOP_EXE") {
+                let trimmed = desktop_env.trim();
+                if !trimmed.is_empty() {
+                    let desktop_dst = PathBuf::from(trimmed);
+                    if daumhost_core::update::replace_file_atomic(&desktop_bak, &desktop_dst).is_ok()
+                    {
+                        desktop_restored = true;
+                    }
+                }
+            }
+        }
         let msg = format!("已手动回滚至版本 {from_ver}");
         {
             let mut rt = self.runtime.write().unwrap();
             rt.update.state = "rolled_back".into();
             rt.update.at = Some(now_ms());
             rt.update.message = msg.clone();
+            if desktop_restored {
+                rt.desktop_updated = true;
+                rt.tray_again = true;
+            }
         }
         self.note("update", &msg);
         Ok(from_ver)

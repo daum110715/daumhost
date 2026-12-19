@@ -14,6 +14,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow, WindowEvent};
 
 const EXIT_CODE_RESTART: i32 = 42;
+const EXIT_CODE_RESTART_ALL: i32 = 43;
 const DEFAULT_WIDTH_DIP: f64 = 840.0;
 const DEFAULT_HEIGHT_DIP: f64 = 940.0;
 const WORKAREA_MARGIN_DIP: f64 = 32.0;
@@ -22,6 +23,7 @@ const DEFAULT_TONES: [&str; 5] = ["6a4c9e", "1a8c57", "c47f17", "c43c4b", "8b839
 const CLIP_MAX: usize = 20 * 1024 * 1024;
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static DESKTOP_EXE_PATH: OnceLock<PathBuf> = OnceLock::new();
 static GROUND_COLORREF: AtomicU32 = AtomicU32::new(0x00F3_F6F9);
 static CLIP_SYNC_ON: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN_GLOBAL: AtomicBool = AtomicBool::new(false);
@@ -531,7 +533,7 @@ fn sync_autostart_registry(on: bool) {
             return;
         }
         if on {
-            if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe) = canonical_desktop_exe() {
                 let mut val: Vec<u16> = format!("\"{}\" /quiet\0", exe.display())
                     .encode_utf16()
                     .collect();
@@ -556,7 +558,7 @@ fn sync_autostart_registry(_on: bool) {}
 
 #[cfg(windows)]
 fn sync_shortcuts(on: bool) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = canonical_desktop_exe() else {
         return;
     };
     let dir = exe
@@ -1036,10 +1038,20 @@ fn clamp_initial_height(win: &WebviewWindow) {
     }
 }
 
+fn canonical_desktop_exe() -> Option<PathBuf> {
+    if let Some(p) = DESKTOP_EXE_PATH.get() {
+        return Some(p.clone());
+    }
+    std::env::current_exe().ok()
+}
+
 fn spawn_daemon_process(port: u16, #[cfg(windows)] job: Option<usize>) -> Option<Child> {
     let bin = resolve_daemon_binary();
     let mut cmd = Command::new(&bin);
     cmd.env("DAUMHOST_SUPERVISED", "1");
+    if let Some(cur_exe) = canonical_desktop_exe() {
+        cmd.env("DAUMHOST_DESKTOP_EXE", cur_exe);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1052,6 +1064,29 @@ fn spawn_daemon_process(port: u16, #[cfg(windows)] job: Option<usize>) -> Option
     }
     wait_for_daemon(port, 80);
     Some(child)
+}
+
+fn relaunch_self(app: &AppHandle, show_window: bool) {
+    if SHUTTING_DOWN_GLOBAL.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(cur_exe) = canonical_desktop_exe() {
+        let mut cmd = Command::new(&cur_exe);
+        cmd.arg("--asked")
+            .arg("--after")
+            .arg(std::process::id().to_string());
+        if !show_window {
+            cmd.arg("/quiet");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let _ = cmd.spawn();
+    }
+    SHUTTING_DOWN_GLOBAL.store(false, Ordering::SeqCst);
+    graceful_quit(app);
 }
 
 fn graceful_quit(app: &AppHandle) {
@@ -1144,7 +1179,7 @@ fn elevate_restart(app: AppHandle, window: WebviewWindow) -> String {
         use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let Ok(exe) = std::env::current_exe() else {
+        let Some(exe) = canonical_desktop_exe() else {
             return "error:1".into();
         };
         let verb: Vec<u16> = "runas\0".encode_utf16().collect();
@@ -1211,6 +1246,10 @@ fn confirm_quit_if_busy(app: &AppHandle) -> bool {
 }
 
 fn main() {
+    // Capture the original exe path before daumhostd can rename it to `.old-<ts>` during an in-place update.
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = DESKTOP_EXE_PATH.set(exe);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let quiet = args.iter().any(|a| a == "/quiet");
 
@@ -1449,9 +1488,21 @@ fn main() {
                             let tell_text = lines[5].trim().to_string();
                             let autostart = lines[6].trim() == "1";
                             let shortcut = lines[7].trim() == "1";
+                            let tray_again = lines.get(8).map(|s| s.trim() == "1").unwrap_or(false);
                             let clip_on = lines.get(9).map(|s| s.trim() == "1").unwrap_or(false);
                             let rest_on = lines.get(10).map(|s| s.trim() == "1").unwrap_or(false);
                             let off = mode == "off";
+
+                            if tray_again && mode != "busy" {
+                                let visible = handle
+                                    .get_webview_window("main")
+                                    .and_then(|w| w.is_visible().ok())
+                                    .unwrap_or(false);
+                                if !visible {
+                                    relaunch_self(&handle, false);
+                                    break;
+                                }
+                            }
 
                             CLIP_SYNC_ON.store(clip_on, Ordering::Relaxed);
 
@@ -1554,7 +1605,10 @@ fn main() {
                                         .unwrap()
                                         .map(|t| t.elapsed())
                                         .unwrap_or(Duration::ZERO);
-                                    if status.code() == Some(EXIT_CODE_RESTART) {
+                                    if status.code() == Some(EXIT_CODE_RESTART_ALL) {
+                                        fails = 0;
+                                        "restart_all"
+                                    } else if status.code() == Some(EXIT_CODE_RESTART) {
                                         fails = 0;
                                         "restart_reload"
                                     } else {
@@ -1572,6 +1626,15 @@ fn main() {
                             None => "restart",
                         }
                     };
+
+                    if action == "restart_all" {
+                        let visible = handle
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(true);
+                        relaunch_self(&handle, visible);
+                        break;
+                    }
 
                     if action == "still_starting" {
                         if let Some(tray) = handle.tray_by_id(TRAY_ID) {
