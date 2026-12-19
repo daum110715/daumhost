@@ -689,7 +689,7 @@ fn restore_backup(install_dir: &Path, record: &UpdateRollbackRecord) -> CoreResu
     Ok(())
 }
 
-fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
     let tmp = dst.with_extension("new.tmp");
     fs::copy(src, &tmp)?;
     #[cfg(unix)]

@@ -68,6 +68,11 @@ async fn main() {
     rotate_log_if_large(&log_path, 1_048_576);
     install_panic_log_hook(log_path.clone());
     daumhost_core::update::clear_old_backups(&root_dir);
+    if let Some(desktop_exe) = env_path("DAUMHOST_DESKTOP_EXE") {
+        if let Some(parent) = desktop_exe.parent() {
+            daumhost_core::update::clear_old_backups(parent);
+        }
+    }
 
     let platform = Arc::new(NativePlatform::new());
     maybe_migrate_legacy_config(&data_dir);
