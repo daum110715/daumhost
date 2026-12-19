@@ -62,6 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           REMOTE_TAGS=$(git ls-remote --tags origin | awk '{print $2}' | sed 's|refs/tags/||' | grep -v '\^{}$' || true)
+          export REMOTE_TAGS
           RESULT=$(node -e '
             const fs = require("fs");
             const cargo = fs.readFileSync("Cargo.toml", "utf8");
