@@ -1220,9 +1220,8 @@ fn main() {
             if let Ok(pid) = pid_s.parse::<u32>() {
                 unsafe {
                     use windows_sys::Win32::Foundation::CloseHandle;
-                    use windows_sys::Win32::System::Threading::{
-                        OpenProcess, WaitForSingleObject, SYNCHRONIZE,
-                    };
+                    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+                    const SYNCHRONIZE: u32 = 0x0010_0000;
                     let old = OpenProcess(SYNCHRONIZE, 0, pid);
                     if !old.is_null() {
                         WaitForSingleObject(old, 10_000);
