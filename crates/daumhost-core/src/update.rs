@@ -356,24 +356,84 @@ pub async fn check_github_releases(
         api_base.trim_end_matches('/'),
         repo.trim_matches('/')
     );
-    let resp = client
-        .get(&url)
-        .header("User-Agent", format!("daumhost/{current_version}"))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| CoreError::Internal(format!("GitHub Releases request failed: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(CoreError::Internal(format!(
-            "GitHub Releases API returned HTTP {}",
-            resp.status().as_u16()
-        )));
+    let api_result: CoreResult<Option<UpdateCandidate>> = async {
+        let resp = client
+            .get(&url)
+            .header("User-Agent", format!("daumhost/{current_version}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| CoreError::Internal(format!("GitHub Releases request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Internal(format!(
+                "GitHub Releases API returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let releases: Vec<GitHubRelease> = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::Internal(format!("invalid GitHub Releases JSON: {e}")))?;
+        Ok(select_github_release(&releases, current_version, channel))
     }
-    let releases: Vec<GitHubRelease> = resp
-        .json()
-        .await
-        .map_err(|e| CoreError::Internal(format!("invalid GitHub Releases JSON: {e}")))?;
-    Ok(select_github_release(&releases, current_version, channel))
+    .await;
+
+    if api_result.is_ok() || channel != UpdateChannel::Stable || api_base != DEFAULT_GITHUB_API {
+        return api_result;
+    }
+
+    // Fallback: bypass api.github.com rate limits by reading the signed latest release.json directly.
+    let api_err = api_result.unwrap_err();
+    let repo_clean = repo.trim_matches('/');
+    let manifest_url = format!("https://github.com/{repo_clean}/releases/latest/download/{RELEASE_FILE}");
+    let fallback = async {
+        let resp = client
+            .get(&manifest_url)
+            .header("User-Agent", format!("daumhost/{current_version}"))
+            .send()
+            .await
+            .map_err(|e| CoreError::Internal(format!("fallback manifest request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Internal(format!(
+                "fallback manifest returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let env: SignedReleaseEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::Internal(format!("invalid release.json envelope: {e}")))?;
+        let manifest: ReleaseManifest = serde_json::from_str(&env.manifest)
+            .map_err(|e| CoreError::Internal(format!("invalid release manifest JSON: {e}")))?;
+        let current = SemVer::parse(current_version)
+            .ok_or_else(|| CoreError::Internal("invalid current version".into()))?;
+        let latest = SemVer::parse(&manifest.version)
+            .ok_or_else(|| CoreError::Internal("invalid latest manifest version".into()))?;
+        if latest <= current {
+            return Ok(None);
+        }
+        let tag = format!("v{}", manifest.version.trim_start_matches('v'));
+        let dl_base = format!("https://github.com/{repo_clean}/releases/download/{tag}");
+        let mut assets = BTreeMap::new();
+        for (rel_path, entry) in &manifest.files {
+            let asset_name = entry.asset.as_deref().unwrap_or(rel_path.as_str());
+            assets.insert(asset_name.to_string(), format!("{dl_base}/{asset_name}"));
+        }
+        Ok(Some(UpdateCandidate {
+            version: manifest.version,
+            tag: tag.clone(),
+            prerelease: false,
+            channel: UpdateChannel::Stable,
+            published_at: None,
+            html_url: Some(format!("https://github.com/{repo_clean}/releases/tag/{tag}")),
+            notes: String::new(),
+            manifest_url: format!("{dl_base}/{RELEASE_FILE}"),
+            assets,
+        }))
+    }
+    .await;
+
+    fallback.map_err(|fb_err| CoreError::Internal(format!("{api_err}; {fb_err}")))
 }
 
 /// Download signed manifest & assets, verify Ed25519 signature + SHA-256, atomically apply with
