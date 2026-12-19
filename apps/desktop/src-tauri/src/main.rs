@@ -8,13 +8,90 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, WindowEvent};
+use tauri::{LogicalSize, Manager, Size, WebviewWindow, WindowEvent};
 
 const EXIT_CODE_RESTART: i32 = 42;
+const DEFAULT_WIDTH_DIP: f64 = 840.0;
+const DEFAULT_HEIGHT_DIP: f64 = 940.0;
+const WORKAREA_MARGIN_DIP: f64 = 32.0;
 
 struct DaemonSupervisor {
     child: Arc<Mutex<Option<Child>>>,
     shutting_down: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+fn parse_hex_colorref(hex: &str) -> Option<u32> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u32::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u32::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u32::from_str_radix(&s[4..6], 16).ok()?;
+    // Windows COLORREF is 0x00BBGGRR
+    Some((b << 16) | (g << 8) | r)
+}
+
+#[cfg(windows)]
+fn apply_dwm_frame_specs(win: &WebviewWindow, dark: bool, edge_hex: &str) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+    if let Ok(hwnd) = win.hwnd() {
+        let hwnd = hwnd.0 as HWND;
+        unsafe {
+            // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2)
+            let round: i32 = 2;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                33,
+                (&round as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            // DWMWA_USE_IMMERSIVE_DARK_MODE (20)
+            let dark_val: i32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                20,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            // DWMWA_BORDER_COLOR (34)
+            if let Some(colorref) = parse_hex_colorref(edge_hex) {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    34,
+                    (&colorref as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dwm_frame_specs(_win: &WebviewWindow, _dark: bool, _edge_hex: &str) {}
+
+#[tauri::command]
+fn apply_window_look(window: WebviewWindow, dark: bool, _ground: String, edge: String) {
+    apply_dwm_frame_specs(&window, dark, &edge);
+}
+
+fn clamp_initial_height(win: &WebviewWindow) {
+    if let Ok(Some(monitor)) = win.current_monitor() {
+        let scale = monitor.scale_factor();
+        if scale > 0.0 {
+            let max_h = (monitor.size().height as f64 / scale) - WORKAREA_MARGIN_DIP;
+            if max_h > 560.0 && DEFAULT_HEIGHT_DIP > max_h {
+                let _ = win.set_size(Size::Logical(LogicalSize {
+                    width: DEFAULT_WIDTH_DIP,
+                    height: max_h,
+                }));
+                let _ = win.center();
+            }
+        }
+    }
 }
 
 fn daemon_ui_port() -> u16 {
@@ -98,12 +175,13 @@ fn main() {
     let sup_stop = shutting_down.clone();
 
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![apply_window_look])
         .manage(DaemonSupervisor {
             child: child_arc.clone(),
             shutting_down: shutting_down.clone(),
         })
         .setup(move |app| {
-            let open_item = MenuItem::with_id(app, "open", "打开 Daumhost", true, None::<&str>)?;
+            let open_item = MenuItem::with_id(app, "open", "打开 daumhost", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
 
@@ -135,6 +213,8 @@ fn main() {
             let _ = tray.build(app);
 
             if let Some(win) = app.get_webview_window("main") {
+                clamp_initial_height(&win);
+                apply_dwm_frame_specs(&win, false, "e6d9e7");
                 if let Ok(parsed) = ui_url.parse() {
                     let _ = win.navigate(parsed);
                 }
