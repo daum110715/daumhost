@@ -1,242 +1,337 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchState, postAction } from './api';
-import { ApprovalBanner } from './components/ApprovalBanner';
-import type { DaemonUiState, FeedLine, WorkspaceEntry } from './types';
+import { ConfirmDialog, ShellReviewDialog, WsReviewDialog, type ConfirmState } from './components/Dialogs';
+import { Lightbox } from './components/Lightbox';
+import { Rail, type PageId } from './components/Rail';
+import { Titlebar } from './components/Titlebar';
+import {
+  applyThemeWithTransition,
+  cssColorHex,
+  isFramed,
+  paintFavicon,
+  tellWindowLook,
+  themeOf
+} from './host';
+import type { DaemonUiState, FeedLine, ShelfFile, ThemeName } from './types';
 import { FeedView } from './views/FeedView';
 import { GalleryView } from './views/GalleryView';
-import { OverviewView } from './views/OverviewView';
-import { SettingsView, type SettingsTab } from './views/SettingsView';
+import { HomeView } from './views/HomeView';
+import {
+  AboutView,
+  AccessView,
+  ConnectionView,
+  MachineView,
+  WorkspacesView
+} from './views/SettingsViews';
 
-type MainRoute = 'overview' | 'gallery' | 'feed' | 'settings';
+const MODE_COLORS: Record<string, string> = {
+  idle: 'ok',
+  busy: 'busy',
+  connecting: 'wait',
+  retry: 'wait',
+  auth: 'bad',
+  gone: 'bad'
+};
 
-function parseHash(): { route: MainRoute; settingsTab: SettingsTab } {
-  const h = window.location.hash.replace(/^#/, '');
-  if (h === 'gallery') return { route: 'gallery', settingsTab: 'connection' };
-  if (h === 'feed') return { route: 'feed', settingsTab: 'connection' };
-  if (h === 'connection' || h === 'settings') return { route: 'settings', settingsTab: 'connection' };
-  if (h === 'workspaces' || h === 'access' || h === 'machine' || h === 'about') {
-    return { route: 'settings', settingsTab: h };
-  }
-  return { route: 'overview', settingsTab: 'connection' };
-}
+const MODE_LABELS: Record<string, string> = {
+  gone: '未运行',
+  busy: '执行中',
+  idle: '空闲',
+  connecting: '连接中',
+  retry: '重连中',
+  auth: '登录失败',
+  off: '已暂停',
+  unset: '未配置'
+};
 
 export function App() {
-  const initial = parseHash();
-  const [route, setRoute] = useState<MainRoute>(initial.route);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>(initial.settingsTab);
   const [state, setState] = useState<DaemonUiState | null>(null);
+  const [gone, setGone] = useState(false);
+  const [page, setPage] = useState<PageId>('home');
   const [feed, setFeed] = useState<FeedLine[]>([]);
-  const [connected, setConnected] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [shellError, setShellError] = useState('');
+  const [wsError, setWsError] = useState('');
+  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+  const [lbItems, setLbItems] = useState<ShelfFile[]>([]);
+  const [lbIndex, setLbIndex] = useState(-1);
 
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
-    }, 3000);
-  }, []);
+  const framed = isFramed();
+  const initializedRef = useRef(false);
+  const themeOriginRef = useRef<[number, number] | null>(null);
+  const routedRef = useRef(false);
+  const bootRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    const onHashChange = () => {
-      const parsed = parseHash();
-      setRoute(parsed.route);
-      if (parsed.route === 'settings') {
-        setSettingsTab(parsed.settingsTab);
+  const applyState = useCallback((next: DaemonUiState) => {
+    if (bootRef.current == null) {
+      bootRef.current = next.boot;
+    } else if (next.boot !== bootRef.current) {
+      window.location.reload();
+      return;
+    }
+
+    const theme = themeOf(next.theme);
+    const origin = themeOriginRef.current;
+    themeOriginRef.current = null;
+    applyThemeWithTransition(theme, origin, !initializedRef.current);
+    initializedRef.current = true;
+
+    setState(next);
+    setGone(false);
+
+    if (!routedRef.current) {
+      routedRef.current = true;
+      if (!window.location.hash && next.missing.length) {
+        setPage(next.config.ssh.target ? 'workspaces' : 'connection');
       }
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    }
   }, []);
 
-  useEffect(() => {
-    let closed = false;
-    fetchState()
-      .then((s) => {
-        if (!closed) {
-          setState(s);
-          document.documentElement.setAttribute('data-theme', s.theme || 'plum');
-        }
-      })
-      .catch(() => {});
+  const refresh = useCallback(
+    (s?: DaemonUiState) => {
+      if (s) {
+        applyState(s);
+        return;
+      }
+      void fetchState()
+        .then(applyState)
+        .catch(() => setGone(true));
+    },
+    [applyState]
+  );
 
+  useEffect(() => {
+    refresh();
+    const timer = window.setInterval(() => refresh(), 2500);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
+
+  useEffect(() => {
     const es = new EventSource('/events');
-    es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
-    es.onmessage = (ev) => {
+    es.onmessage = (e) => {
       try {
-        const next: DaemonUiState = JSON.parse(ev.data);
-        setState(next);
-        document.documentElement.setAttribute('data-theme', next.theme || 'plum');
-      } catch {
-        // ignore malformed frame
-      }
-    };
-    es.addEventListener('lines', (ev) => {
-      try {
-        const incoming: FeedLine[] = JSON.parse((ev as MessageEvent).data);
+        const line = JSON.parse(e.data) as FeedLine;
         setFeed((prev) => {
-          const map = new Map<number, FeedLine>();
-          for (const item of prev) map.set(item.n, item);
-          for (const item of incoming) map.set(item.n, item);
-          return Array.from(map.values())
-            .sort((a, b) => a.n - b.n)
-            .slice(-600);
+          const next = [...prev, line];
+          return next.length > 500 ? next.slice(next.length - 500) : next;
         });
       } catch {
-        // ignore
+        // ignore malformed lines
       }
-    });
-
-    return () => {
-      closed = true;
-      es.close();
     };
+    return () => es.close();
   }, []);
 
-  const navigate = (nextRoute: MainRoute, nextTab?: SettingsTab) => {
-    setRoute(nextRoute);
-    if (nextRoute === 'settings') {
-      const targetTab = nextTab ?? settingsTab;
-      setSettingsTab(targetTab);
-      window.location.hash = targetTab;
-    } else {
-      window.location.hash = nextRoute;
-    }
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onScheme = () => tellWindowLook();
+    mq.addEventListener('change', onScheme);
+    return () => mq.removeEventListener('change', onScheme);
+  }, []);
+
+  const mode = !state
+    ? 'connecting'
+    : gone
+      ? 'gone'
+      : state.running.length
+        ? 'busy'
+        : state.tunnel.state === 'up'
+          ? 'idle'
+          : state.tunnel.state;
+
+  useEffect(() => {
+    document.body.dataset.mode = mode;
+    const color = `#${cssColorHex(`var(--${MODE_COLORS[mode] ?? 'off'})`)}`;
+    paintFavicon(color);
+    const label = MODE_LABELS[mode] ?? mode;
+    document.title = `daumhost · ${label}`;
+  }, [mode, state?.theme]);
+
+  const ask = useCallback((opts: Omit<ConfirmState, 'resolve'>): Promise<boolean> => {
+    return new Promise((resolve) => {
+      setConfirmState({ ...opts, resolve });
+    });
+  }, []);
+
+  const handleConfirmClose = (ok: boolean) => {
+    if (!confirmState) return;
+    const fn = confirmState.resolve;
+    setConfirmState(null);
+    fn(ok);
   };
 
-  const handlePost = async (
-    path: string,
-    body?: unknown,
-    sensitive = false,
-    okMsg?: string
-  ) => {
+  const onThemePick = (theme: ThemeName, origin: [number, number]) => {
+    themeOriginRef.current = origin;
+    applyThemeWithTransition(theme, origin, false);
+  };
+
+  const handleShellDecide = async (action: 'deny' | 'once' | 'remember') => {
+    if (!state?.shell.pending) return;
+    setShellError('');
     try {
-      const next = await postAction<DaemonUiState>(path, body, sensitive);
-      if (next && typeof next === 'object') {
-        if ('config' in next) {
-          setState(next);
-        } else if ('state' in next && (next as Record<string, unknown>).state) {
-          setState((next as unknown as { state: DaemonUiState }).state);
-        }
-      }
-      if (okMsg) notify(okMsg);
+      const next = await postAction<DaemonUiState>(
+        '/shell/decide',
+        { id: state.shell.pending.id, action },
+        true
+      );
+      applyState(next);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '操作失败');
+      setShellError(err instanceof Error ? err.message : '操作失败');
     }
   };
 
-  if (!state) {
-    return (
-      <div className="main" style={{ paddingTop: 64 }}>
-        <div className="card">
-          <h2 className="card-title">正在连接本地 Daumhost 守护进程...</h2>
-          <p className="muted">请确认 daumhostd 正在运行（默认端口 7799）。</p>
-        </div>
-      </div>
-    );
-  }
+  const handleWsDecide = async (action: 'deny' | 'allow') => {
+    if (!state?.manage.pending) return;
+    setWsError('');
+    try {
+      const next = await postAction<DaemonUiState>('/manage/decide', {
+        id: state.manage.pending.id,
+        action
+      });
+      applyState(next);
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+
+  const galleryCount = state ? state.shelf.reduce((acc, g) => acc + g.files.length, 0) : 0;
+  const missingConnection = Boolean(state && !state.config.ssh.target);
+  const missingWorkspaces = Boolean(state && state.missing.length > 0 && state.config.ssh.target);
+
+  const chipText = MODE_LABELS[mode] ?? mode;
+  const chipSub = !state
+    ? ''
+    : mode === 'busy'
+      ? state.running.length === 1
+        ? state.running[0].what
+        : `${state.running.length} 个任务运行中`
+      : mode === 'idle'
+        ? state.config.ssh.target || '已连接'
+        : mode === 'connecting'
+          ? state.config.ssh.target
+          : mode === 'off'
+            ? '不接收任务'
+            : mode === 'unset'
+              ? '尚未填写服务器'
+              : mode === 'gone'
+                ? '后台进程已停止'
+                : '重连中';
+
+  const activeSingle = state && state.running.length === 1 ? state.running[0] : null;
+  const gaugePercent =
+    mode === 'busy' && activeSingle?.total && activeSingle.total > 0
+      ? activeSingle.n / activeSingle.total
+      : null;
 
   return (
-    <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-title">daumhost</span>
-          <span className={`pill ${connected ? 'ok' : 'warn'}`} style={{ padding: '2px 8px' }}>
-            <span className="dot" />
-            {connected ? '实时' : '重连'}
-          </span>
-        </div>
+    <>
+      <Titlebar framed={framed} />
 
-        <nav className="nav">
-          <button
-            className={`nav-btn ${route === 'overview' ? 'active' : ''}`}
-            onClick={() => navigate('overview')}
-          >
-            <span>总览</span>
-            {state.running.length > 0 && <span className="pill ok">{state.running.length}</span>}
-          </button>
-          <button
-            className={`nav-btn ${route === 'gallery' ? 'active' : ''}`}
-            onClick={() => navigate('gallery')}
-          >
-            <span>产出文件</span>
-            <span className="muted">{state.shelf.length}</span>
-          </button>
-          <button
-            className={`nav-btn ${route === 'feed' ? 'active' : ''}`}
-            onClick={() => navigate('feed')}
-          >
-            <span>实时日志</span>
-            <span className="muted">{feed.length}</span>
-          </button>
-          <button
-            className={`nav-btn ${route === 'settings' ? 'active' : ''}`}
-            onClick={() => navigate('settings', settingsTab)}
-          >
-            <span>设置</span>
-            {state.missing.length > 0 && <span className="pill warn">!</span>}
-          </button>
-        </nav>
-
-        <div className="sidebar-footer">
-          <div>v{state.version.name}</div>
-          <div className="mono">{state.platform}</div>
-        </div>
-      </aside>
-
-      <main className="main">
-        <ApprovalBanner
-          state={state}
-          onShellDecide={(id, action) =>
-            handlePost('/shell/decide', { id, action }, true, 'Shell 审批已提交')
-          }
-          onManageDecide={(id, action) =>
-            handlePost('/manage/decide', { id, action }, true, '工作区审批已提交')
-          }
+      <div className="shell">
+        <Rail
+          page={page}
+          onSelect={setPage}
+          framed={framed}
+          galleryCount={galleryCount}
+          missingConnection={missingConnection}
+          missingWorkspaces={missingWorkspaces}
+          chipText={chipText}
+          chipSub={chipSub}
+          gaugePercent={gaugePercent}
         />
 
-        {route === 'overview' && (
-          <OverviewView
-            state={state}
-            onPauseToggle={() =>
-              handlePost(
-                state.config.paused ? '/resume' : '/pause',
-                undefined,
-                false,
-                state.config.paused ? '已恢复接收任务' : '已暂停接收任务'
-              )
-            }
-            onReconnect={() => handlePost('/reconnect', undefined, false, '正在重连隧道')}
-            onJumpSettings={(tab) => navigate('settings', tab as SettingsTab)}
-          />
-        )}
+        <main className="main" id="main">
+          {!state ? (
+            <section className="page">
+              <div className="state">
+                <h2 className="state-word">…</h2>
+                <p className="state-what">正在连接后台服务</p>
+              </div>
+            </section>
+          ) : (
+            <>
+              {page === 'home' && (
+                <HomeView state={state} gone={gone} onRefresh={refresh} onNavigate={setPage} />
+              )}
+              {page === 'gallery' && (
+                <GalleryView
+                  groups={state.shelf}
+                  onOpenLightbox={(items, index) => {
+                    setLbItems(items);
+                    setLbIndex(index);
+                  }}
+                />
+              )}
+              {page === 'feed' && <FeedView lines={feed} />}
+              {page === 'connection' && (
+                <ConnectionView
+                  state={state}
+                  onRefresh={refresh}
+                  onAsk={ask}
+                  onThemePick={onThemePick}
+                />
+              )}
+              {page === 'workspaces' && (
+                <WorkspacesView
+                  state={state}
+                  onRefresh={refresh}
+                  onAsk={ask}
+                  onThemePick={onThemePick}
+                />
+              )}
+              {page === 'access' && (
+                <AccessView
+                  state={state}
+                  onRefresh={refresh}
+                  onAsk={ask}
+                  onThemePick={onThemePick}
+                />
+              )}
+              {page === 'machine' && (
+                <MachineView
+                  state={state}
+                  onRefresh={refresh}
+                  onAsk={ask}
+                  onThemePick={onThemePick}
+                />
+              )}
+              {page === 'about' && (
+                <AboutView
+                  state={state}
+                  onRefresh={refresh}
+                  onAsk={ask}
+                  onThemePick={onThemePick}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
 
-        {route === 'gallery' && (
-          <GalleryView
-            state={state}
-            onReveal={(path, show) => handlePost('/reveal', { path, show }, false)}
-          />
-        )}
+      <ShellReviewDialog
+        pending={state?.shell.pending ?? null}
+        behind={state?.shell.behind ?? 0}
+        error={shellError}
+        onDecide={(a) => void handleShellDecide(a)}
+      />
 
-        {route === 'feed' && <FeedView lines={feed} logPath={state.paths.log} />}
+      <WsReviewDialog
+        pending={state?.manage.pending ?? null}
+        behind={state?.manage.behind ?? 0}
+        error={wsError}
+        onDecide={(a) => void handleWsDecide(a)}
+      />
 
-        {route === 'settings' && (
-          <SettingsView
-            state={state}
-            tab={settingsTab}
-            onTabChange={(t) => navigate('settings', t)}
-            onSaveConnection={(ssh, relay) =>
-              handlePost('/config', { ssh, relay }, false, '连接设置已保存')
-            }
-            onSaveWorkspaces={(workspaces: WorkspaceEntry[]) =>
-              handlePost('/config', { workspaces }, false, '工作区配置已保存')
-            }
-            onPost={handlePost}
-          />
-        )}
-      </main>
+      <ConfirmDialog state={confirmState} onClose={handleConfirmClose} />
 
-      {toast && <div className="toast">{toast}</div>}
-    </div>
+      <Lightbox
+        items={lbItems}
+        index={lbIndex}
+        onChangeIndex={setLbIndex}
+        onClose={() => {
+          setLbItems([]);
+          setLbIndex(-1);
+        }}
+      />
+    </>
   );
 }

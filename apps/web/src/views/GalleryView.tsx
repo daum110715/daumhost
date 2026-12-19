@@ -1,85 +1,73 @@
-import { formatDuration, formatTime } from '../api';
-import type { DaemonUiState } from '../types';
+import { postAction } from '../api';
+import { formatClock, formatTook } from '../host';
+import type { ShelfFile, ShelfGroup } from '../types';
 
 interface GalleryViewProps {
-  state: DaemonUiState;
-  onReveal: (absPath: string, show: boolean) => void;
+  groups: ShelfGroup[];
+  onOpenLightbox: (items: ShelfFile[], index: number) => void;
 }
 
-function fileKind(name: string): 'image' | 'video' | 'text' | 'other' {
-  const lower = name.toLowerCase();
-  if (/\.(png|jpe?g|gif|webp|svg|bmp)$/.test(lower)) return 'image';
-  if (/\.(mp4|webm|mov|mkv)$/.test(lower)) return 'video';
-  if (/\.(txt|md|json|log|csv|xml|yaml|yml)$/.test(lower)) return 'text';
-  return 'other';
-}
+const IMAGE_RE = /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/i;
+const VIDEO_RE = /\.(mp4|webm|mov|m4v|ogv)$/i;
 
-export function GalleryView({ state, onReveal }: GalleryViewProps) {
-  if (state.shelf.length === 0) {
-    return (
-      <div className="card">
-        <h2 className="card-title">产出文件</h2>
-        <p className="muted" style={{ marginTop: 8 }}>
-          最近 30 次任务的回传文件会自动陈列在这里，目前暂无记录。
-        </p>
-      </div>
-    );
-  }
+export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
+  const totalFiles = groups.reduce((acc, g) => acc + g.files.length, 0);
 
   return (
-    <>
-      {state.shelf.map((group) => (
-        <div className="card" key={group.name}>
-          <div className="card-header">
-            <div>
-              <h3 className="card-title mono">{group.what}</h3>
-              <div className="muted">
-                {formatTime(group.at)}
-                {group.ms != null ? ` · 耗时 ${formatDuration(group.ms)}` : ''} · {group.files.length} 个文件
-              </div>
+    <section className="page" id="page-gallery">
+      <div className="page-head">
+        <h2>输出</h2>
+        <span className="sub-line" id="g-sub">
+          {totalFiles > 0 ? `${groups.length} 组，共 ${totalFiles} 个文件` : ''}
+        </span>
+      </div>
+
+      <div id="groups" style={{ marginTop: '18px' }}>
+        {groups.map((g) => (
+          <section className="group" key={`${g.name}-${g.at}`}>
+            <div className="group-head">
+              <b>{g.what || g.name}</b>
+              <span className="sub-line">
+                {formatClock(g.at)}
+                {g.ms ? ` · ${formatTook(g.ms)}` : ''}
+              </span>
             </div>
-          </div>
-          <div className="gallery-grid">
-            {group.files.map((file) => {
-              const kind = fileKind(file.name);
-              const href = file.url || '#';
-              return (
-                <div className="gallery-item" key={file.path}>
-                  {kind === 'image' && file.url ? (
-                    <a href={href} target="_blank" rel="noreferrer">
-                      <img className="gallery-thumb" src={file.url} alt={file.name} loading="lazy" />
-                    </a>
-                  ) : kind === 'video' && file.url ? (
-                    <video className="gallery-thumb" src={file.url} controls preload="metadata" />
-                  ) : (
-                    <a className="gallery-thumb" href={href} target="_blank" rel="noreferrer">
-                      {kind === 'text' ? '文本预览' : '打开文件'}
-                    </a>
-                  )}
-                  <div className="gallery-meta">
-                    <div
-                      className="mono"
-                      title={file.name}
-                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                    >
-                      {file.name}
-                    </div>
-                    <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
-                      <button
-                        className="btn"
-                        style={{ padding: '3px 8px', fontSize: 12 }}
-                        onClick={() => onReveal(file.path, true)}
-                      >
-                        打开目录
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ))}
-    </>
+            <div className="tiles">
+              {g.files.map((f, idx) => {
+                const isImg = IMAGE_RE.test(f.name);
+                const isVid = VIDEO_RE.test(f.name);
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    className="tile"
+                    onClick={() => {
+                      if ((isImg || isVid) && f.url) {
+                        onOpenLightbox(g.files, idx);
+                      } else {
+                        void postAction('/reveal', { path: f.path, select: true }).catch(() => {});
+                      }
+                    }}
+                  >
+                    {isImg && f.url ? (
+                      <img src={f.url} alt={f.name} loading="lazy" />
+                    ) : isVid && f.url ? (
+                      <video src={f.url} muted preload="metadata" />
+                    ) : (
+                      <span className="file-ext">{f.name.split('.').pop()?.toUpperCase() || 'FILE'}</span>
+                    )}
+                    <span className="cap">{f.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+      </div>
+
+      <p className="empty panel" id="g-empty" style={{ marginTop: '18px' }} hidden={groups.length > 0}>
+        任务生成并保留在本机的文件会列在这里，最多保留最近 30 次任务。图片和视频可以直接预览。
+      </p>
+    </section>
   );
 }

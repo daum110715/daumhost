@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Daumhost",
+  "productName": "daumhost",
   "version": "0.9.0",
   "identifier": "com.daumhost.desktop",
   "build": {
@@ -10,14 +10,17 @@
     "frontendDist": "../../web/dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "Daumhost",
-        "width": 1120,
-        "height": 740,
-        "minWidth": 840,
+        "title": "daumhost",
+        "width": 840,
+        "height": 940,
+        "minWidth": 520,
         "minHeight": 560,
+        "center": true,
+        "decorations": false,
         "resizable": true
       }
     ],

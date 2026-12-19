@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="plum">
+<html lang="zh-CN">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Daumhost</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>daumhost</title>
+    <script>
+      try {
+        const theme = localStorage.getItem('daumhost-theme');
+        document.documentElement.dataset.theme = { cream: 'cream', teal: 'teal', lime: 'teal' }[theme] ?? 'plum';
+      } catch {}
+    </script>
+    <link rel="icon" id="favicon" href="data:," />
   </head>
-  <body>
+  <body data-mode="connecting">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
