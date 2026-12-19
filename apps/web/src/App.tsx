@@ -109,17 +109,36 @@ export function App() {
     const es = new EventSource('/events');
     es.onmessage = (e) => {
       try {
-        const line = JSON.parse(e.data) as FeedLine;
-        setFeed((prev) => {
-          const next = [...prev, line];
-          return next.length > 500 ? next.slice(next.length - 500) : next;
-        });
+        const next = JSON.parse(e.data) as DaemonUiState;
+        if (next && next.tunnel && next.config) {
+          applyState(next);
+        }
       } catch {
-        // ignore malformed lines
+        // ignore malformed state events
       }
     };
+    es.addEventListener('lines', (e) => {
+      try {
+        const incoming = JSON.parse((e as MessageEvent<string>).data) as FeedLine[];
+        if (!Array.isArray(incoming) || incoming.length === 0) return;
+        setFeed((prev) => {
+          const seen = new Set(prev.map((l) => l.n));
+          const merged = [...prev];
+          for (const item of incoming) {
+            if (!seen.has(item.n)) {
+              seen.add(item.n);
+              merged.push(item);
+            }
+          }
+          merged.sort((a, b) => a.n - b.n);
+          return merged.length > 500 ? merged.slice(merged.length - 500) : merged;
+        });
+      } catch {
+        // ignore malformed feed lines
+      }
+    });
     return () => es.close();
-  }, []);
+  }, [applyState]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -183,10 +202,14 @@ export function App() {
     if (!state?.manage.pending) return;
     setWsError('');
     try {
-      const next = await postAction<DaemonUiState>('/manage/decide', {
-        id: state.manage.pending.id,
-        action
-      });
+      const next = await postAction<DaemonUiState>(
+        '/manage/decide',
+        {
+          id: state.manage.pending.id,
+          action
+        },
+        true
+      );
       applyState(next);
     } catch (err) {
       setWsError(err instanceof Error ? err.message : '操作失败');
