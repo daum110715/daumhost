@@ -200,13 +200,13 @@ try {
 
   // Verify Gallery view shows collected output
   await page.locator('button[data-page="gallery"]').click();
-  await page.getByText('result.txt').waitFor({ timeout: 10_000 });
+  await page.locator('#page-gallery .cap', { hasText: 'result.txt' }).waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '04-gallery.png'), fullPage: true });
   log('Captured 04-gallery.png');
 
   // Verify Live Feed view
   await page.locator('button[data-page="feed"]').click();
-  await page.getByText('daumhostd 已启动').waitFor({ timeout: 10_000 });
+  await page.locator('#page-feed').getByText('daumhostd 已启动').waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '05-feed.png'), fullPage: true });
   log('Captured 05-feed.png');
 
