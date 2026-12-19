@@ -204,12 +204,9 @@ async fn run_loop(
         }
         if use_via {
             if let Ok(exe) = std::env::current_exe() {
+                let exe_str = exe.display().to_string().replace('\\', "/");
                 args.push("-o".into());
-                args.push(format!(
-                    "ProxyCommand=\"{}\" via {}",
-                    exe.display(),
-                    ssh.via
-                ));
+                args.push(format!("ProxyCommand=\"{exe_str}\" via {}", ssh.via));
             }
         }
         args.push("-R".into());
@@ -241,6 +238,8 @@ async fn run_loop(
         });
 
         let mut cmd = Command::new("ssh");
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

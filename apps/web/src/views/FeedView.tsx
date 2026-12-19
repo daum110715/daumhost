@@ -1,8 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { formatClock } from '../host';
+import { formatStamp, isReducedMotion } from '../anim';
 import type { FeedLine } from '../types';
 
 type FeedFilter = 'all' | 'job' | 'tunnel';
+
+const KINDS: Record<FeedFilter, string[] | null> = {
+  all: null,
+  job: ['job', 'out', 'shell'],
+  tunnel: ['tunnel', 'ssh', 'relay']
+};
+
+const TAGS: Record<string, string> = {
+  job: '任务',
+  tunnel: '连接',
+  daumhost: 'daumhost',
+  shell: 'Shell',
+  relay: 'Relay'
+};
 
 interface FeedViewProps {
   lines: FeedLine[];
@@ -20,32 +34,26 @@ export function FeedView({ lines }: FeedViewProps) {
     if (!wrap) return;
     const active = wrap.querySelector<HTMLButtonElement>(`button[data-filter="${filter}"]`);
     if (!active) return;
-    const wr = wrap.getBoundingClientRect();
-    const ar = active.getBoundingClientRect();
     setKnobStyle({
-      transform: `translateX(${ar.left - wr.left}px)`,
-      width: `${ar.width}px`
+      width: `${active.offsetWidth}px`,
+      transform: `translateX(${active.offsetLeft}px)`
     });
   }, [filter]);
 
-  const filtered = lines.filter((line) => {
-    if (filter === 'all') return true;
-    if (filter === 'job') return line.kind.startsWith('job') || line.job != null;
-    return line.kind.startsWith('tunnel') || line.kind === 'sys' || line.kind === 'relay';
-  });
+  const allowed = KINDS[filter];
+  const filtered = allowed ? lines.filter((l) => allowed.includes(l.kind)) : lines;
 
   useEffect(() => {
     const el = termRef.current;
-    if (el && stickBottom) {
-      el.scrollTop = el.scrollHeight;
-    }
+    if (!el || !stickBottom) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: isReducedMotion() ? 'auto' : 'smooth' });
   }, [filtered.length, stickBottom]);
 
   const onScroll = () => {
     const el = termRef.current;
     if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-    setStickBottom(atBottom);
+    const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 16;
+    setStickBottom(atEnd);
   };
 
   return (
@@ -82,7 +90,7 @@ export function FeedView({ lines }: FeedViewProps) {
           hidden={stickBottom}
           onClick={() => {
             const el = termRef.current;
-            if (el) el.scrollTop = el.scrollHeight;
+            if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
             setStickBottom(true);
           }}
         >
@@ -90,12 +98,19 @@ export function FeedView({ lines }: FeedViewProps) {
         </button>
       </div>
       <div className="term panel" id="term" role="log" ref={termRef} onScroll={onScroll}>
-        {filtered.map((line) => (
-          <div key={line.n} className={`ev ${line.kind}`}>
-            <span className="t num">{formatClock(line.t)}</span>
-            <span className="msg">{line.text}</span>
-          </div>
-        ))}
+        {filtered.map((item) => {
+          const raw = item.kind === 'out' || item.kind === 'ssh';
+          return (
+            <div
+              key={item.n}
+              className={`ln k-${item.kind}${raw ? ' raw' : ''}${raw && item.job ? ' of-job' : ''}`}
+            >
+              <time>{raw ? '' : formatStamp(item.t)}</time>
+              <i>{raw && item.job ? `#${item.job}` : (TAGS[item.kind] ?? '')}</i>
+              <span>{item.text}</span>
+            </div>
+          );
+        })}
       </div>
     </section>
   );

@@ -684,7 +684,8 @@ async fn post_reveal(
         return c.into_response();
     }
     let p = PathBuf::from(&body.path);
-    if !p.starts_with(&st.app.keep_dir) || !p.exists() {
+    let allowed = p.starts_with(&st.app.keep_dir) || p == st.app.log_path;
+    if !allowed || !p.exists() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let _ = st.app.platform.reveal_path(&p, body.show);

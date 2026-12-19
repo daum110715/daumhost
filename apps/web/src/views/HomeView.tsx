@@ -1,7 +1,8 @@
 import { useState } from 'react';
+import { SegmentedStrip, ticked, useCountUp, useSwapAnim } from '../anim';
 import { postAction } from '../api';
-import { SparkChart } from '../components/Charts';
 import { formatAgo, formatBytesShort, formatClock, formatTook, formatUptime } from '../host';
+import { SparkChart } from '../components/Charts';
 import type { DaemonUiState } from '../types';
 import type { PageId } from '../components/Rail';
 
@@ -10,10 +11,14 @@ interface HomeViewProps {
   gone: boolean;
   onRefresh: (s?: DaemonUiState) => void;
   onNavigate: (page: PageId) => void;
+  onOpenKept: (path: string, fromRect: DOMRect) => void;
 }
 
-export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) {
-  const [openJob, setOpenJob] = useState<number | null>(null);
+const bytes = (n: number) =>
+  n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
+
+export function HomeView({ state, gone, onRefresh, onNavigate, onOpenKept }: HomeViewProps) {
+  const [openJobs, setOpenJobs] = useState<Set<number>>(() => new Set());
   const [elevateError, setElevateError] = useState('');
   const [busyAction, setBusyAction] = useState(false);
 
@@ -55,10 +60,20 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
   };
 
   const [word, what, detail] = modeCopy[mode] ?? [mode, '', ''];
+  const wordRef = useSwapAnim<HTMLHeadingElement>(word);
+  const whatRef = useSwapAnim<HTMLParagraphElement>(what);
 
   const totalToday = state.today.done + state.today.failed;
+  const todayText = useCountUp(totalToday);
+  const queueText = useCountUp(state.queued.length);
   const lastJob = state.jobs[0];
+
   const progress = j?.total && j.total > 0 ? Math.max(0, Math.min(1, j.n / j.total)) : null;
+
+  const activeAll = [
+    ...state.running.map((x) => ({ ...x, queued: false, at: x.started })),
+    ...state.queued.map((x) => ({ ...x, queued: true, started: x.at, n: 0, total: null as number | null }))
+  ];
 
   const cpuName = (state.machine?.cpuName || '')
     .replace(/\s+/g, ' ')
@@ -66,6 +81,28 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
     .trim();
   const memSamples = state.machine?.mem ?? [];
   const memLast = memSamples.length ? memSamples[memSamples.length - 1] : 0;
+
+  const clip = state.clipboard;
+  const clipGoing = clip?.going as { at: number; way: string; type: 'text' | 'image'; size: number; sent: number } | null;
+  const clipWaiting = clip?.waiting as { type: 'text' | 'image'; size: number } | null;
+  const clipLast = clip?.last as { ok: boolean; way: string; type: 'text' | 'image'; size: number; why?: string; at: number; again?: boolean } | null;
+
+  let clipLeft = '还没有同步过内容。在这台电脑上复制文字或图片，会同步到服务器的 ~/.daumhost/clipboard/。';
+  let clipRight = '';
+  let clipWidth = 0;
+  if (clipGoing) {
+    clipWidth = clipGoing.size ? clipGoing.sent / clipGoing.size : 1;
+    clipLeft = `${clipGoing.way === 'up' ? '正在同步到服务器' : '服务器正在写入'}：${clipGoing.type === 'image' ? '图片' : '文字'}，${bytes(clipGoing.size)}`;
+    clipRight = `${Math.floor(clipWidth * 100)}%`;
+  } else if (clipWaiting) {
+    clipLeft = `等隧道连上后同步：${clipWaiting.type === 'image' ? '图片' : '文字'}，${bytes(clipWaiting.size)}`;
+  } else if (clipLast) {
+    clipWidth = 1;
+    clipLeft = clipLast.ok === false
+      ? `${clipLast.way === 'up' ? '同步到服务器' : '写入剪贴板'}失败：${clipLast.why ?? ''}`
+      : `${clipLast.way === 'up' ? '已同步到服务器' : '服务器已写入'}：${clipLast.type === 'image' ? '图片' : '文字'}，${bytes(clipLast.size)}`;
+    clipRight = clipLast.ok === false && clipLast.again ? '15 秒后重试' : formatAgo(clipLast.at);
+  }
 
   const runAction = async (path: string, body?: unknown) => {
     setBusyAction(true);
@@ -79,6 +116,15 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
     }
   };
 
+  const toggleJob = (id: number) => {
+    setOpenJobs((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const missingText = state.missing.length
     ? state.config.ssh.target
       ? '还有工作区配置未完成，填写后即可接收任务。'
@@ -88,10 +134,10 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
   return (
     <section className="page" id="page-home">
       <div className="state" aria-live="polite">
-        <h2 className="state-word" id="state-word">
+        <h2 className="state-word" id="state-word" ref={wordRef}>
           {word}
         </h2>
-        <p className="state-what" id="state-what">
+        <p className="state-what" id="state-what" ref={whatRef}>
           {what}
         </p>
         <p className="state-detail" id="state-detail">
@@ -120,10 +166,8 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
           </button>
         </div>
 
-        <div className={`strip-wrap${progress != null ? ' open' : ''}`} id="strip-wrap" hidden={progress == null}>
-          <div className="strip" id="strip">
-            <i style={{ width: `${(progress ?? 0) * 100}%` }} />
-          </div>
+        <div className="strip-wrap" id="strip-wrap" hidden={progress == null}>
+          <SegmentedStrip id="strip" fill={progress} segs={48} />
           <div className="strip-meta">
             <span id="strip-left">
               {j && j.total ? `${j.n} / ${j.total}，${Math.floor((j.n / j.total) * 100)}%` : ''}
@@ -151,9 +195,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
       <div className="figures">
         <div className="figure">
           <span>今天</span>
-          <b id="f-today" className="num">
-            {totalToday}
-          </b>
+          <b id="f-today">{todayText}</b>
           <small id="f-today-sub">
             {state.today.failed
               ? `个任务，${state.today.failed} 个失败`
@@ -171,9 +213,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
         </div>
         <div className="figure">
           <span>排队</span>
-          <b id="f-queue" className="num">
-            {state.queued.length}
-          </b>
+          <b id="f-queue">{queueText}</b>
           <small>个任务等待</small>
         </div>
         <div className="figure">
@@ -195,26 +235,58 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
         </div>
       </div>
 
-      <section className="block" id="active-sec" hidden={state.running.length === 0}>
+      <section className="block" id="active-sec" hidden={activeAll.length < 2}>
         <div className="block-head">
           <h3>运行中</h3>
           <span className="sub-line" id="active-sub">
-            {state.running.length} / {state.parallel}
+            {`${state.running.length} 个运行中${state.queued.length ? `，${state.queued.length} 个排队` : ''}，最多同时运行 ${state.parallel} 个`}
           </span>
         </div>
         <div className="panel">
           <ol className="list" id="active">
-            {state.running.map((job) => (
-              <li key={job.id}>
-                <div className="line">
-                  <i className="dot running" />
-                  <span className="what">{job.what}</span>
-                  <span className="when num">{formatClock(job.started)}</span>
-                  <span className="took num">{formatTook(now - job.started)}</span>
-                </div>
+            {activeAll.map((x) => (
+              <li className="job live" key={`${x.queued ? 'q' : 'r'}-${x.id}`}>
+                <span className="at num">#{x.id}</span>
+                <span className="what">
+                  <span>{x.what}</span>
+                  <SegmentedStrip
+                    className="strip mini"
+                    fill={x.total && x.total > 0 ? x.n / x.total : null}
+                    segs={32}
+                  />
+                </span>
+                <span className="took num">
+                  {x.queued
+                    ? `已等待 ${formatTook(now - x.at)}`
+                    : x.total && x.total > 0
+                      ? `${x.n} / ${x.total}，已运行 ${formatTook(now - x.started)}`
+                      : `已运行 ${formatTook(now - x.started)}`}
+                </span>
+                <span className={`tag ${x.queued ? 'wait' : 'run'}`}>
+                  {x.queued ? '排队中' : '运行中'}
+                </span>
               </li>
             ))}
           </ol>
+        </div>
+      </section>
+
+      <section className="block" id="clip-sec" hidden={!clip?.on}>
+        <div className="block-head">
+          <h3>剪贴板</h3>
+          <span className="sub-line">与服务器同步</span>
+        </div>
+        <div
+          className={`clip-bar${clipGoing ? ' going' : clipWaiting ? ' wait' : clipLast?.ok === false ? ' bad' : ''}`}
+          id="clip-bar"
+        >
+          <i id="clip-fill" style={{ width: `${clipWidth * 100}%` }} />
+        </div>
+        <div className="strip-meta">
+          <span id="clip-left">{clipLeft}</span>
+          <span className="num" id="clip-right">
+            {clipRight}
+          </span>
         </div>
       </section>
 
@@ -239,7 +311,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
                   >
                     {state.elevate.admin
                       ? `正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。${state.elevate.on ? '' : '下次打开时将不再申请管理员权限。'}`
-                      : '当前以普通权限运行。'}
+                      : '打开 daumhost 时不申请管理员权限，当前以普通权限运行。'}
                   </small>
                   <small
                     className="err"
@@ -261,7 +333,7 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
                       const next = await postAction<DaemonUiState>('/elevate', { on: e.target.checked });
                       onRefresh(next);
                     } catch (err) {
-                      setElevateError(err instanceof Error ? err.message : '操作失败');
+                      setElevateError(err instanceof Error ? err.message : '当前版本不支持运行时提权切换');
                     }
                   }}
                 />
@@ -299,45 +371,73 @@ export function HomeView({ state, gone, onRefresh, onNavigate }: HomeViewProps) 
         <div className="block-head">
           <h3>最近的任务</h3>
           <span className="sub-line" id="jobs-sub">
-            {state.jobs.length ? `共 ${state.jobs.length} 条` : ''}
+            {state.jobs.length ? `${state.jobs.length} 个，最新的在前` : ''}
           </span>
         </div>
         <div className="panel">
           <ol className="list" id="jobs">
             {state.jobs.map((job) => {
-              const isOpen = openJob === job.id;
+              const isOpen = openJobs.has(job.id);
+              const kept = job.paths?.length ? job.paths : null;
               return (
-                <li key={job.id} className={isOpen ? 'open' : undefined}>
-                  <button
-                    type="button"
-                    className="line"
+                <li key={job.id}>
+                  <div
+                    className="job"
+                    tabIndex={0}
+                    role="button"
                     aria-expanded={isOpen}
-                    onClick={() => setOpenJob(isOpen ? null : job.id)}
+                    onClick={() => toggleJob(job.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleJob(job.id);
+                      }
+                    }}
                   >
-                    <i className={`dot ${job.ok ? 'ok' : 'bad'}`} />
+                    <span className="at num">{formatClock(job.started)}</span>
                     <span className="what">{job.what}</span>
-                    <span className="when num">{formatClock(job.started)}</span>
                     <span className="took num">{formatTook(job.ms)}</span>
-                  </button>
-                  {isOpen && (
-                    <div className="job-detail">
-                      <pre>{job.tail || '无输出'}</pre>
-                      {job.paths.length > 0 && (
-                        <div className="job-files">
-                          {job.paths.map((p, i) => (
-                            <button
-                              key={p}
-                              type="button"
-                              className="link"
-                              onClick={() => void postAction('/reveal', { path: p, select: true }).catch(() => {})}
-                            >
-                              打开 {job.files[i] || p}
-                            </button>
-                          ))}
+                    <span className={`tag ${job.ok ? 'ok' : 'bad'}`}>{job.ok ? '成功' : '失败'}</span>
+                    {kept && (
+                      <button
+                        type="button"
+                        className="open"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenKept(kept[0], e.currentTarget.getBoundingClientRect());
+                        }}
+                      >
+                        打开
+                      </button>
+                    )}
+                  </div>
+                  <div className={`fold${isOpen ? ' open' : ''}`}>
+                    <div>
+                      {kept && (
+                        <div className="acts">
+                          <button
+                            type="button"
+                            onClick={(e) => onOpenKept(kept[0], e.currentTarget.getBoundingClientRect())}
+                          >
+                            在「输出」中查看
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              ticked(e.currentTarget);
+                              void postAction('/reveal', { path: kept[0], show: true }).catch(() => {});
+                            }}
+                          >
+                            在文件夹中显示
+                          </button>
                         </div>
                       )}
+                      <pre className="out">
+                        {(job.files?.length ? `已返回服务器：${job.files.join('、')}\n\n` : '') +
+                          (job.tail || '（无输出）').trim()}
+                      </pre>
                     </div>
-                  )}
+                  </div>
                 </li>
               );
             })}

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { installPressSpring } from './anim';
 import { fetchState, postAction } from './api';
 import { ConfirmDialog, ShellReviewDialog, WsReviewDialog, type ConfirmState } from './components/Dialogs';
-import { Lightbox } from './components/Lightbox';
+import { Lightbox, type LightboxItem } from './components/Lightbox';
 import { Rail, type PageId } from './components/Rail';
 import { Titlebar } from './components/Titlebar';
 import {
@@ -12,7 +13,7 @@ import {
   tellWindowLook,
   themeOf
 } from './host';
-import type { DaemonUiState, FeedLine, ShelfFile, ThemeName } from './types';
+import type { DaemonUiState, FeedLine, ThemeName } from './types';
 import { FeedView } from './views/FeedView';
 import { GalleryView } from './views/GalleryView';
 import { HomeView } from './views/HomeView';
@@ -52,14 +53,17 @@ export function App() {
   const [shellError, setShellError] = useState('');
   const [wsError, setWsError] = useState('');
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
-  const [lbItems, setLbItems] = useState<ShelfFile[]>([]);
+  const [lbItems, setLbItems] = useState<LightboxItem[]>([]);
   const [lbIndex, setLbIndex] = useState(-1);
+  const [lbFrom, setLbFrom] = useState<DOMRect | null>(null);
 
   const framed = isFramed();
   const initializedRef = useRef(false);
   const themeOriginRef = useRef<[number, number] | null>(null);
   const routedRef = useRef(false);
   const bootRef = useRef<string | null>(null);
+
+  useEffect(() => installPressSpring(), []);
 
   const applyState = useCallback((next: DaemonUiState) => {
     if (bootRef.current == null) {
@@ -131,7 +135,7 @@ export function App() {
             }
           }
           merged.sort((a, b) => a.n - b.n);
-          return merged.length > 500 ? merged.slice(merged.length - 500) : merged;
+          return merged.length > 600 ? merged.slice(merged.length - 600) : merged;
         });
       } catch {
         // ignore malformed feed lines
@@ -181,6 +185,24 @@ export function App() {
   const onThemePick = (theme: ThemeName, origin: [number, number]) => {
     themeOriginRef.current = origin;
     applyThemeWithTransition(theme, origin, false);
+  };
+
+  const handleOpenKept = (path: string, fromRect: DOMRect) => {
+    if (!state) return;
+    const flat: LightboxItem[] = state.shelf.flatMap((g) =>
+      g.files
+        .filter((f) => Boolean(f.url))
+        .map((f) => ({ ...f, cap: f.name.split('/').pop() ?? f.name, what: g.what }))
+    );
+    const idx = flat.findIndex((it) => it.path === path);
+    if (idx < 0) {
+      void postAction('/reveal', { path, show: false }).catch(() => {});
+      return;
+    }
+    setPage('gallery');
+    setLbFrom(fromRect);
+    setLbItems(flat);
+    setLbIndex(idx);
   };
 
   const handleShellDecide = async (action: 'deny' | 'once' | 'remember') => {
@@ -273,12 +295,19 @@ export function App() {
           ) : (
             <>
               {page === 'home' && (
-                <HomeView state={state} gone={gone} onRefresh={refresh} onNavigate={setPage} />
+                <HomeView
+                  state={state}
+                  gone={gone}
+                  onRefresh={refresh}
+                  onNavigate={setPage}
+                  onOpenKept={handleOpenKept}
+                />
               )}
               {page === 'gallery' && (
                 <GalleryView
                   groups={state.shelf}
-                  onOpenLightbox={(items, index) => {
+                  onOpenLightbox={(items, index, fromRect) => {
+                    setLbFrom(fromRect);
                     setLbItems(items);
                     setLbIndex(index);
                   }}
@@ -288,6 +317,8 @@ export function App() {
               {page === 'connection' && (
                 <ConnectionView
                   state={state}
+                  page={page}
+                  onNavigate={setPage}
                   onRefresh={refresh}
                   onAsk={ask}
                   onThemePick={onThemePick}
@@ -296,6 +327,8 @@ export function App() {
               {page === 'workspaces' && (
                 <WorkspacesView
                   state={state}
+                  page={page}
+                  onNavigate={setPage}
                   onRefresh={refresh}
                   onAsk={ask}
                   onThemePick={onThemePick}
@@ -304,6 +337,8 @@ export function App() {
               {page === 'access' && (
                 <AccessView
                   state={state}
+                  page={page}
+                  onNavigate={setPage}
                   onRefresh={refresh}
                   onAsk={ask}
                   onThemePick={onThemePick}
@@ -312,6 +347,8 @@ export function App() {
               {page === 'machine' && (
                 <MachineView
                   state={state}
+                  page={page}
+                  onNavigate={setPage}
                   onRefresh={refresh}
                   onAsk={ask}
                   onThemePick={onThemePick}
@@ -320,6 +357,8 @@ export function App() {
               {page === 'about' && (
                 <AboutView
                   state={state}
+                  page={page}
+                  onNavigate={setPage}
                   onRefresh={refresh}
                   onAsk={ask}
                   onThemePick={onThemePick}
@@ -349,10 +388,15 @@ export function App() {
       <Lightbox
         items={lbItems}
         index={lbIndex}
-        onChangeIndex={setLbIndex}
+        fromRect={lbFrom}
+        onChangeIndex={(i) => {
+          setLbFrom(null);
+          setLbIndex(i);
+        }}
         onClose={() => {
           setLbItems([]);
           setLbIndex(-1);
+          setLbFrom(null);
         }}
       />
     </>
