@@ -3,7 +3,7 @@ name: Daumhost Cross-Platform CI
 on:
   pull_request:
   push:
-    branches: ["refactor/**"]
+    branches: ["refactor/**", "fix/**"]
   workflow_dispatch:
   workflow_call:
 
@@ -258,10 +258,25 @@ jobs:
             pwsh -NoProfile -Command "Compress-Archive -Path 'ci-portable/*' -DestinationPath 'ci-artifacts/installers/daumhost-windows-x86_64-portable.zip' -Force"
             find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp {} ci-artifacts/installers/ \;
           else
-            tar -czf ci-artifacts/installers/daumhost-linux-x86_64-portable.tar.gz -C ci-portable .
+            tar -czf ci-artifacts/installers/daumhost-linux-x86_64-portable.tar.gz -C ci-portable daumhostd daumhost daumhost-bridge daumhost-desktop web
           fi
           rm -rf ci-portable
           ls -lh ci-artifacts/installers/
+
+      - name: Verify portable release archive layout and installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            node scripts/verify_release_archive.mjs \
+              --platform windows \
+              --archive ci-artifacts/installers/daumhost-windows-x86_64-portable.zip \
+              --installers-dir ci-artifacts/installers
+          else
+            node scripts/verify_release_archive.mjs \
+              --platform linux \
+              --archive ci-artifacts/installers/daumhost-linux-x86_64-portable.tar.gz
+          fi
 
       - name: Upload Windows installers & portable package (ready for direct trial)
         if: always() && runner.os == 'Windows'

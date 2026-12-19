@@ -283,11 +283,21 @@ jobs:
             pwsh -NoProfile -Command "Compress-Archive -Path 'portable/*' -DestinationPath 'release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.zip' -Force"
             find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp {} release-staging/ \;
           else
-            tar -czf "release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.tar.gz" -C portable .
+            tar -czf "release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.tar.gz" -C portable daumhostd daumhost daumhost-bridge daumhost-desktop web
             find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.AppImage" \) -exec cp {} release-staging/ \;
           fi
 
           ls -lh release-staging/
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            node scripts/verify_release_archive.mjs \
+              --platform windows \
+              --archive "release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.zip" \
+              --installers-dir release-staging
+          else
+            node scripts/verify_release_archive.mjs \
+              --platform linux \
+              --archive "release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.tar.gz"
+          fi
 
       - name: Upload staged release artifacts
         uses: actions/upload-artifact@v4

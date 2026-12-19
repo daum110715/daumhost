@@ -59,9 +59,9 @@ echo "[colab-ci] Step 4/5: Tauri 2 Linux desktop build"
 t_tauri=$(date +%s)
 
 echo "[colab-ci] Step 5/5: E2E & UI verification"
-DAUMHOST_DAEMON_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_cli.mjs
-DAUMHOST_DAEMON_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_relay_and_update.mjs
-DAUMHOST_DAEMON_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_release_verify.mjs
+DAUMHOSTD_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_cli.mjs
+DAUMHOSTD_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_relay_and_update.mjs
+node scripts/e2e_release_verify.mjs --daemon "${CARGO_TARGET_DIR}/release/daumhostd"
 t_end=$(date +%s)
 
 echo "[colab-ci] Timing summary (seconds):"
