@@ -63,6 +63,7 @@ async fn main() {
         .unwrap_or_else(|| resolve_default_web_dist(&exe_dir, &cwd));
 
     let platform = Arc::new(NativePlatform::new());
+    maybe_migrate_legacy_config(&data_dir);
     let app = DaemonApp::new(root_dir, data_dir, platform);
 
     if worker_only {
@@ -157,6 +158,55 @@ fn resolve_default_data_dir(cwd: &std::path::Path) -> PathBuf {
         }
     }
     cwd.join(".tools/remote")
+}
+
+fn maybe_migrate_legacy_config(data_dir: &std::path::Path) {
+    let target = data_dir.join("config.json");
+    if target.exists() {
+        return;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                candidates.push(
+                    PathBuf::from(&local).join("Programs/daumhost/.tools/remote/config.json"),
+                );
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                candidates.push(
+                    PathBuf::from(&appdata).join("daumhost-backup-0.8.14/config.json"),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            candidates.push(PathBuf::from(home).join(".tools/remote/config.json"));
+        }
+    }
+    for src in candidates {
+        if src.exists() {
+            let _ = std::fs::create_dir_all(data_dir);
+            match std::fs::copy(&src, &target) {
+                Ok(_) => {
+                    tracing::info!(
+                        "migrated legacy v0.8.x config from {} to {}",
+                        src.display(),
+                        target.display()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("failed to migrate legacy config {}: {e}", src.display());
+                }
+            }
+        }
+    }
 }
 
 fn resolve_default_web_dist(exe_dir: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
