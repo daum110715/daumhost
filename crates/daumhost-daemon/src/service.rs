@@ -372,7 +372,11 @@ impl DaemonApp {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_GITHUB_API.to_string());
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let current_ver = env!("CARGO_PKG_VERSION");
 
         match check_github_releases(&client, &api_base, &repo, current_ver, channel).await {
@@ -442,7 +446,11 @@ impl DaemonApp {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root_dir.clone());
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let current_ver = env!("CARGO_PKG_VERSION");
 
         let outcome = apply_github_update(
