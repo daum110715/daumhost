@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { drawRailIcon, useCountUp } from '../anim';
 import { getTauriWindow } from '../host';
 
 export type PageId =
@@ -47,6 +48,7 @@ export function Rail({
   const [sliderStyle, setSliderStyle] = useState<React.CSSProperties>({});
   const [hoverStyle, setHoverStyle] = useState<React.CSSProperties>({ opacity: 0 });
   const [plateStyle, setPlateStyle] = useState<React.CSSProperties>({});
+  const galleryText = useCountUp(galleryCount);
 
   const inSettings = SETTINGS_PAGES.some((s) => s.id === page);
   const missingAny = missingConnection || missingWorkspaces;
@@ -65,14 +67,22 @@ export function Rail({
     });
   }, [page, inSettings]);
 
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const selector = inSettings ? 'button[data-group="settings"]' : `button[data-page="${page}"]`;
+    const svg = nav.querySelector<SVGSVGElement>(`${selector} svg`);
+    drawRailIcon(svg);
+  }, [page, inSettings]);
+
   useLayoutEffect(() => {
     const sub = subRef.current;
     if (!sub || !inSettings) return;
     const active = sub.querySelector<HTMLButtonElement>(`button[data-page="${page}"]`);
-    if (!active) return;
-    const sr = sub.querySelector('div')?.getBoundingClientRect();
+    const inner = sub.querySelector('div');
+    if (!active || !inner) return;
+    const sr = inner.getBoundingClientRect();
     const ar = active.getBoundingClientRect();
-    if (!sr) return;
     setPlateStyle({
       transform: `translateY(${ar.top - sr.top}px)`,
       height: `${ar.height}px`
@@ -150,8 +160,8 @@ export function Rail({
           onClick={() => onSelect('home')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M6 18A8.5 8.5 0 1 1 18 18" />
-            <path d="M12 12l3.6-3.6" />
+            <path d="M6 18A8.5 8.5 0 1 1 18 18" pathLength="1" />
+            <path d="M12 12l3.6-3.6" pathLength="1" />
             <circle className="dot" cx="12" cy="12" r="1.4" />
           </svg>
           <span>总览</span>
@@ -166,13 +176,13 @@ export function Rail({
           onClick={() => onSelect('gallery')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
-            <rect x="3.5" y="4.5" width="17" height="15" rx="3.5" />
-            <path d="M3.8 15.4 9 11l3.6 3.1 2.8-2.2 4.8 3.8" />
-            <circle cx="15.6" cy="8.4" r="1.3" />
+            <rect x="3.5" y="4.5" width="17" height="15" rx="3.5" pathLength="1" />
+            <path d="M3.8 15.4 9 11l3.6 3.1 2.8-2.2 4.8 3.8" pathLength="1" />
+            <circle cx="15.6" cy="8.4" r="1.3" pathLength="1" />
           </svg>
           <span>输出</span>
           <b className="count num" id="n-gallery">
-            {galleryCount > 0 ? galleryCount : ''}
+            {galleryCount > 0 ? galleryText : ''}
           </b>
         </button>
 
@@ -185,7 +195,7 @@ export function Rail({
           onClick={() => onSelect('feed')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 12h3.8l2.3-5 4.6 10 2.5-5H21" />
+            <path d="M3 12h3.8l2.3-5 4.6 10 2.5-5H21" pathLength="1" />
           </svg>
           <span>动态</span>
         </button>
@@ -200,9 +210,9 @@ export function Rail({
           onClick={() => onSelect(inSettings ? page : 'connection')}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 8h8.4M17.6 8H20M4 16h2.4M11.6 16H20" />
-            <circle cx="15" cy="8" r="2.6" />
-            <circle cx="9" cy="16" r="2.6" />
+            <path d="M4 8h8.4M17.6 8H20M4 16h2.4M11.6 16H20" pathLength="1" />
+            <circle cx="15" cy="8" r="2.6" pathLength="1" />
+            <circle cx="9" cy="16" r="2.6" pathLength="1" />
           </svg>
           <span>设置</span>
           <i className="badge" id="badge" hidden={!missingAny} />

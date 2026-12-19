@@ -1,62 +1,111 @@
+import { formatDay, ticked } from '../anim';
 import { postAction } from '../api';
-import { formatClock, formatTook } from '../host';
-import type { ShelfFile, ShelfGroup } from '../types';
+import { formatTook } from '../host';
+import type { LightboxItem } from '../components/Lightbox';
+import type { ShelfGroup } from '../types';
 
 interface GalleryViewProps {
   groups: ShelfGroup[];
-  onOpenLightbox: (items: ShelfFile[], index: number) => void;
+  onOpenLightbox: (items: LightboxItem[], index: number, fromRect: DOMRect) => void;
 }
 
-const IMAGE_RE = /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/i;
-const VIDEO_RE = /\.(mp4|webm|mov|m4v|ogv)$/i;
+const caption = (name: string) => name.split('/').pop() ?? name;
+const isVideoFile = (name: string) => /\.(mp4|webm)$/i.test(name);
 
 export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
-  const totalFiles = groups.reduce((acc, g) => acc + g.files.length, 0);
+  const flatItems: LightboxItem[] = groups.flatMap((g) =>
+    g.files
+      .filter((f) => Boolean(f.url))
+      .map((f) => ({ ...f, cap: caption(f.name), what: g.what }))
+  );
+
+  const firstPath = flatItems[0]?.path;
 
   return (
     <section className="page" id="page-gallery">
       <div className="page-head">
         <h2>输出</h2>
         <span className="sub-line" id="g-sub">
-          {totalFiles > 0 ? `${groups.length} 组，共 ${totalFiles} 个文件` : ''}
+          {groups.length ? `${groups.length} 次任务，最新的在前` : ''}
         </span>
+        <button
+          type="button"
+          className="link end"
+          id="g-folder"
+          hidden={!groups.length || !firstPath}
+          onClick={(e) => {
+            if (!firstPath) return;
+            ticked(e.currentTarget);
+            void postAction('/reveal', { path: firstPath, show: true }).catch(() => {});
+          }}
+        >
+          打开文件夹
+        </button>
       </div>
 
       <div id="groups" style={{ marginTop: '18px' }}>
         {groups.map((g) => (
           <section className="group" key={`${g.name}-${g.at}`}>
             <div className="group-head">
-              <b>{g.what || g.name}</b>
-              <span className="sub-line">
-                {formatClock(g.at)}
-                {g.ms ? ` · ${formatTook(g.ms)}` : ''}
+              <b>{g.what}</b>
+              <span>
+                {formatDay(g.at)}
+                {g.ms ? `，耗时 ${formatTook(g.ms)}` : ''}
               </span>
             </div>
             <div className="tiles">
-              {g.files.map((f, idx) => {
-                const isImg = IMAGE_RE.test(f.name);
-                const isVid = VIDEO_RE.test(f.name);
+              {g.files.map((f) => {
+                const isVid = Boolean(f.url && isVideoFile(f.name));
+                const isImg = Boolean(f.url && !isVid);
+                const ext = (f.name.match(/\.([^./]{1,6})$/)?.[1] ?? '文件').toUpperCase();
                 return (
                   <button
                     key={f.path}
                     type="button"
-                    className="tile"
-                    onClick={() => {
-                      if ((isImg || isVid) && f.url) {
-                        onOpenLightbox(g.files, idx);
+                    className={`tile${!f.url ? ' doc' : ''}`}
+                    title={f.name}
+                    data-path={f.path}
+                    onClick={(e) => {
+                      if (f.url) {
+                        const idx = flatItems.findIndex((it) => it.path === f.path);
+                        onOpenLightbox(flatItems, Math.max(0, idx), e.currentTarget.getBoundingClientRect());
                       } else {
-                        void postAction('/reveal', { path: f.path, select: true }).catch(() => {});
+                        void postAction('/reveal', { path: f.path, show: false }).catch(() => {});
                       }
                     }}
                   >
-                    {isImg && f.url ? (
-                      <img src={f.url} alt={f.name} loading="lazy" />
-                    ) : isVid && f.url ? (
-                      <video src={f.url} muted preload="metadata" />
-                    ) : (
-                      <span className="file-ext">{f.name.split('.').pop()?.toUpperCase() || 'FILE'}</span>
-                    )}
-                    <span className="cap">{f.name}</span>
+                    {!f.url ? (
+                      <b>{ext}</b>
+                    ) : isVid ? (
+                      <>
+                        <video
+                          src={`${f.url}#t=0.1`}
+                          muted
+                          loop
+                          playsInline
+                          preload="metadata"
+                          onMouseEnter={(e) => void e.currentTarget.play().catch(() => {})}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.pause();
+                            e.currentTarget.currentTime = 0.1;
+                          }}
+                        />
+                        <i className="play">
+                          <svg viewBox="0 0 10 12">
+                            <path d="M0 0l10 6-10 6z" />
+                          </svg>
+                        </i>
+                      </>
+                    ) : isImg ? (
+                      <img
+                        src={f.url!}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        onLoad={(e) => e.currentTarget.classList.add('in')}
+                      />
+                    ) : null}
+                    <span className="cap">{caption(f.name)}</span>
                   </button>
                 );
               })}

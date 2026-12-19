@@ -34,6 +34,64 @@ fn parse_hex_colorref(hex: &str) -> Option<u32> {
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn frame_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    id: usize,
+    ref_data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, IsZoomed, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, WM_NCCALCSIZE,
+    };
+
+    if msg == WM_NCCALCSIZE && wparam != 0 {
+        let p = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+        let top = p.rgrc[0].top;
+        let ret = DefSubclassProc(hwnd, msg, wparam, lparam);
+        let pad = if IsZoomed(hwnd) != 0 {
+            GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)
+        } else {
+            0
+        };
+        p.rgrc[0].top = top + pad;
+        let _ = (id, ref_data);
+        return ret;
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn install_native_frameless_subclass(win: &WebviewWindow) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    if let Ok(hwnd) = win.hwnd() {
+        let hwnd = hwnd.0 as HWND;
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(frame_subclass_proc), 0xD404, 0);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn install_native_frameless_subclass(_win: &WebviewWindow) {}
+
+#[cfg(windows)]
 fn apply_dwm_frame_specs(win: &WebviewWindow, dark: bool, edge_hex: &str) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -214,6 +272,7 @@ fn main() {
 
             if let Some(win) = app.get_webview_window("main") {
                 clamp_initial_height(&win);
+                install_native_frameless_subclass(&win);
                 apply_dwm_frame_specs(&win, false, "e6d9e7");
                 if let Ok(parsed) = ui_url.parse() {
                     let _ = win.navigate(parsed);
