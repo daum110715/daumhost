@@ -413,7 +413,7 @@ export function AccessView({ state, onRefresh, onAsk }: SettingsSharedProps) {
       if (!ok) return;
     }
     try {
-      const next = await postAction<DaemonUiState>('/manage', { mode });
+      const next = await postAction<DaemonUiState>('/manage', { mode }, true);
       onRefresh(next);
     } catch (err) {
       setManageError(err instanceof Error ? err.message : '操作失败');
@@ -430,7 +430,7 @@ export function AccessView({ state, onRefresh, onAsk }: SettingsSharedProps) {
       if (!ok) return;
     }
     try {
-      const next = await postAction<DaemonUiState>('/clipboard', { on });
+      const next = await postAction<DaemonUiState>('/clipboard', { on }, true);
       onRefresh(next);
     } catch (err) {
       setClipError(err instanceof Error ? err.message : '操作失败');
@@ -731,11 +731,15 @@ export function AboutView({ state, onRefresh }: SettingsSharedProps) {
   const [busy, setBusy] = useState(false);
   const channel = state.updateChannel ?? state.config.updateChannel ?? 'stable';
 
-  const run = async (path: string, body?: unknown) => {
+  const run = async (path: string, body?: unknown, sensitive = false) => {
     setBusy(true);
     try {
-      const next = await postAction<DaemonUiState>(path, body);
-      onRefresh(next);
+      const res = await postAction<DaemonUiState | { state: DaemonUiState }>(path, body, sensitive);
+      if (res && typeof res === 'object' && 'state' in res && res.state) {
+        onRefresh(res.state);
+      } else {
+        onRefresh(res as DaemonUiState);
+      }
     } catch {
       // state will hold update message
     } finally {
@@ -806,7 +810,7 @@ export function AboutView({ state, onRefresh }: SettingsSharedProps) {
                 type="button"
                 className="primary"
                 disabled={busy}
-                onClick={() => void run('/update/apply')}
+                onClick={() => void run('/update/apply', undefined, true)}
               >
                 下载并安装 {state.update.available.version}
               </button>
@@ -816,13 +820,17 @@ export function AboutView({ state, onRefresh }: SettingsSharedProps) {
                 type="button"
                 className="primary"
                 disabled={busy}
-                onClick={() => void run('/update/restart')}
+                onClick={() => void run('/update/restart', undefined, true)}
               >
                 重启应用
               </button>
             )}
             {state.update.rollback_version && (
-              <button type="button" disabled={busy} onClick={() => void run('/update/rollback')}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run('/update/rollback', undefined, true)}
+              >
                 回滚至 {state.update.rollback_version}
               </button>
             )}
