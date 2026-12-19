@@ -399,11 +399,15 @@ pub async fn check_github_releases(
                 resp.status().as_u16()
             )));
         }
-        let env: SignedReleaseEnvelope = resp
-            .json()
+        let raw_text = resp
+            .text()
             .await
-            .map_err(|e| CoreError::Internal(format!("invalid release.json envelope: {e}")))?;
-        let manifest = verify_signed_manifest(&env, default_release_public_key())?;
+            .map_err(|e| CoreError::Internal(format!("invalid release.json body: {e}")))?;
+        let pubkey = std::env::var("DAUMHOST_UPDATE_PUBKEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_release_public_key().to_string());
+        let manifest = open_release(&raw_text, &pubkey)?;
         let current = SemVer::parse(current_version)
             .ok_or_else(|| CoreError::Internal("invalid current version".into()))?;
         let latest = SemVer::parse(&manifest.version)
@@ -555,7 +559,7 @@ where
                 .as_ref()
                 .and_then(|pm| pm.files.get(rel))
                 .and_then(|f| f.platform.as_deref());
-            entry_plat.is_none() || entry_plat == Some(target_platform)
+            entry_plat.is_none() || entry_plat == Some(target_platform.as_str())
         })
         .collect();
 
