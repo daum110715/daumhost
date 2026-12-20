@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { isReducedMotion, OUT } from '../anim';
-import { reportActionError } from '../api';
-import { getTauriWindow, type ResizeEdge } from '../host';
+import { getTauriWindow, runWindowAction, type ResizeEdge } from '../host';
 
 interface TitlebarProps {
   framed: boolean;
@@ -23,17 +22,22 @@ export function Titlebar({ framed }: TitlebarProps) {
     const win = getTauriWindow();
     if (!win) return;
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     const sync = () => {
-      void win.isMaximized().then(setMaximized).catch(() => {});
+      void win.isMaximized().then((value) => {
+        if (!disposed) setMaximized(value);
+      }).catch(() => {});
     };
     sync();
     void win
       .onResized(sync)
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [framed]);
@@ -55,29 +59,16 @@ export function Titlebar({ framed }: TitlebarProps) {
 
   if (!framed) return null;
 
-  const win = getTauriWindow();
-  const windowAction = async (action: 'minimize' | 'toggleMaximize' | 'hide') => {
-    try {
-      if (!win) throw new Error('桌面窗口接口不可用，请重新打开 daumhost。');
-      await win[action]();
-    } catch {
-      reportActionError(new Error('无法操作桌面窗口，请重新打开 daumhost 后再试。'));
-    }
-  };
-
   const onResizeDown = (edge: string) => (e: React.MouseEvent) => {
     if (e.button !== 0 || maximized) return;
     const dir = EDGE_MAP[edge];
-    if (dir && win) void win.startResizeDragging(dir).catch(() => {});
+    if (dir) void runWindowAction((win) => win.startResizeDragging(dir), '调整窗口大小');
   };
 
   const onDragDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
-    if (e.detail === 2) {
-      if (win) void win.toggleMaximize().catch(() => {});
-      return;
-    }
-    if (win) void win.startDragging().catch(() => {});
+    if (e.detail === 2) void runWindowAction((win) => win.toggleMaximize(), '切换窗口大小');
+    else void runWindowAction((win) => win.startDragging(), '拖动窗口');
   };
 
   return (
@@ -88,13 +79,13 @@ export function Titlebar({ framed }: TitlebarProps) {
         <i data-edge="topright" onMouseDown={onResizeDown('topright')} />
       </div>
       <div className="titlebar" id="titlebar">
-        <div className="drag" id="drag" data-tauri-drag-region onMouseDown={onDragDown} />
+        <div className="drag" id="drag" onMouseDown={onDragDown} />
         <button
           type="button"
           className="tb"
           id="tb-min"
           aria-label="最小化"
-          onClick={() => void windowAction('minimize')}
+          onClick={() => void runWindowAction((win) => win.minimize(), '最小化窗口')}
         >
           <svg viewBox="0 0 10 10" aria-hidden="true">
             <path d="M0 5.5h10" />
@@ -105,7 +96,7 @@ export function Titlebar({ framed }: TitlebarProps) {
           className="tb"
           id="tb-max"
           aria-label={maximized ? '向下还原' : '最大化'}
-          onClick={() => void windowAction('toggleMaximize')}
+          onClick={() => void runWindowAction((win) => win.toggleMaximize(), '切换窗口大小')}
         >
           <svg ref={maxSvgRef} viewBox="0 0 10 10" aria-hidden="true">
             <path
@@ -119,7 +110,7 @@ export function Titlebar({ framed }: TitlebarProps) {
           className="tb close"
           id="tb-close"
           aria-label="关闭"
-          onClick={() => void windowAction('hide')}
+          onClick={() => void runWindowAction((win) => win.hide(), '关闭窗口')}
         >
           <svg viewBox="0 0 10 10" aria-hidden="true">
             <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />

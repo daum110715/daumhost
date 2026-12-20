@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { act, drawRailIcon, useCountUp } from '../anim';
 import { reportActionError } from '../api';
-import { getTauriWindow, openBrowser } from '../host';
+import { openBrowser, runWindowAction } from '../host';
 
 export type PageId =
   | 'home'
@@ -142,10 +142,8 @@ export function Rail({
   const onRailMouseDown = (e: React.MouseEvent) => {
     if (!framed || e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button, input, a, label')) return;
-    const win = getTauriWindow();
-    if (!win) return;
-    if (e.detail === 2) void win.toggleMaximize().catch(() => {});
-    else void win.startDragging().catch(() => {});
+    if (e.detail === 2) void runWindowAction((win) => win.toggleMaximize(), '切换窗口大小');
+    else void runWindowAction((win) => win.startDragging(), '拖动窗口');
   };
 
   return (

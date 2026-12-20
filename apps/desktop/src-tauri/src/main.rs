@@ -220,8 +220,25 @@ fn daemon_http_request(method: &str, path: &str, content_type: Option<&str>, bod
     Some(resp[sep + 4..].to_vec())
 }
 
-fn daemon_post(path: &str) {
-    let _ = daemon_http_request("POST", path, None, &[]);
+fn daemon_post(path: &str) -> bool {
+    daemon_http_request("POST", path, None, &[]).is_some()
+}
+
+fn tray_post(path: &'static str, label: &'static str) {
+    std::thread::spawn(move || {
+        if !daemon_post(path) {
+            show_balloon_notification(label, "后台没有确认这次操作，请打开 daumhost 查看状态后重试。", true);
+        }
+    });
+}
+
+fn show_main_window(app: &AppHandle) {
+    let result = app.get_webview_window("main").map(|win| {
+        win.show().and_then(|()| win.unminimize()).and_then(|()| win.set_focus())
+    });
+    if !matches!(result, Some(Ok(()))) {
+        show_balloon_notification("无法打开 daumhost 窗口", "请从启动图标重新打开 daumhost。", true);
+    }
 }
 
 fn daemon_is_listening(port: u16) -> bool {
@@ -296,10 +313,10 @@ fn encode_ps_utf16(script: &str) -> String {
 }
 
 #[cfg(windows)]
-fn run_ps_hidden(script: &str) {
+fn run_ps_hidden(script: &str) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
     let encoded = encode_ps_utf16(script);
-    let _ = Command::new("powershell.exe")
+    Command::new("powershell.exe")
         .creation_flags(0x0800_0000)
         .args([
             "-NoLogo",
@@ -308,7 +325,7 @@ fn run_ps_hidden(script: &str) {
             "-EncodedCommand",
             &encoded,
         ])
-        .spawn();
+        .spawn()
 }
 
 fn open_local_target(target: &std::ffi::OsStr) -> Result<(), String> {
@@ -383,7 +400,7 @@ fn show_balloon_notification(title: &str, text: &str, is_error: bool) {
          Start-Sleep -Seconds 7\n\
          $n.Dispose()\n"
     );
-    run_ps_hidden(&script);
+    let _ = run_ps_hidden(&script);
 }
 
 #[cfg(not(windows))]
@@ -520,7 +537,8 @@ fn restore_window_place(win: &WebviewWindow) -> bool {
 }
 
 #[cfg(windows)]
-fn sync_autostart_registry(on: bool) {
+fn sync_autostart_registry(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         KEY_SET_VALUE, REG_SZ,
@@ -529,40 +547,47 @@ fn sync_autostart_registry(on: bool) {
         .encode_utf16()
         .collect();
     let name: Vec<u16> = "daumhost\0".encode_utf16().collect();
-    unsafe {
+    let value = if on {
+        let exe = canonical_desktop_exe().ok_or("找不到 daumhost 启动程序。")?;
+        Some(format!("\"{}\" /quiet\0", exe.display()).encode_utf16().collect::<Vec<_>>())
+    } else {
+        None
+    };
+    let rc = unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) != 0 {
-            return;
-        }
-        if on {
-            if let Some(exe) = canonical_desktop_exe() {
-                let mut val: Vec<u16> = format!("\"{}\" /quiet\0", exe.display())
-                    .encode_utf16()
-                    .collect();
-                let _ = RegSetValueExW(
+        let opened = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if opened != 0 {
+            opened
+        } else {
+            let updated = if let Some(value) = value.as_ref() {
+                RegSetValueExW(
                     hkey,
                     name.as_ptr(),
                     0,
                     REG_SZ,
-                    val.as_mut_ptr().cast(),
-                    (val.len() * 2) as u32,
-                );
-            }
-        } else {
-            let _ = RegDeleteValueW(hkey, name.as_ptr());
+                    value.as_ptr().cast(),
+                    (value.len() * 2) as u32,
+                )
+            } else {
+                RegDeleteValueW(hkey, name.as_ptr())
+            };
+            let _ = RegCloseKey(hkey);
+            updated
         }
-        let _ = RegCloseKey(hkey);
+    };
+    if rc == 0 || (!on && rc == ERROR_FILE_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(rc as i32).to_string())
     }
 }
 
 #[cfg(not(windows))]
-fn sync_autostart_registry(_on: bool) {}
+fn sync_autostart_registry(_on: bool) -> Result<(), String> { Ok(()) }
 
 #[cfg(windows)]
-fn sync_shortcuts(on: bool) {
-    let Some(exe) = canonical_desktop_exe() else {
-        return;
-    };
+fn sync_shortcuts(on: bool) -> Result<(), String> {
+    let exe = canonical_desktop_exe().ok_or("找不到 daumhost 启动程序。")?;
     let dir = exe
         .parent()
         .map(|p| p.display().to_string())
@@ -587,11 +612,18 @@ fn sync_shortcuts(on: bool) {
            if (Test-Path $p) { Remove-Item $p -Force }\n\
          }".to_string()
     };
-    run_ps_hidden(&script);
+    let mut child = run_ps_hidden(&format!("$ErrorActionPreference = 'Stop'\n{script}"))
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || match child.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => show_balloon_notification("快捷方式设置未生效", &status.to_string(), true),
+        Err(err) => show_balloon_notification("快捷方式设置未生效", &err.to_string(), true),
+    });
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn sync_shortcuts(_on: bool) {}
+fn sync_shortcuts(_on: bool) -> Result<(), String> { Ok(()) }
 
 #[cfg(windows)]
 fn ensure_single_instance(quiet: bool) -> Option<usize> {
@@ -1404,37 +1436,27 @@ fn main() {
                         ..
                     } = event
                     {
-                        if let Some(win) = tray.app_handle().get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
-                    }
+                    "open" => show_main_window(app),
                     "toggle" => {
                         let off = app
                             .try_state::<DaemonSupervisor>()
                             .map(|s| s.tray_rt.lock().unwrap().off)
                             .unwrap_or(false);
-                        std::thread::spawn(move || daemon_post(if off { "/resume" } else { "/pause" }));
+                        tray_post(if off { "/resume" } else { "/pause" }, "无法切换任务接收状态");
                     }
                     "reconnect" => {
-                        std::thread::spawn(|| daemon_post("/reconnect"));
+                        tray_post("/reconnect", "无法重新连接");
                     }
                     "rest" => {
                         let rest = app
                             .try_state::<DaemonSupervisor>()
                             .map(|s| s.tray_rt.lock().unwrap().rest)
                             .unwrap_or(false);
-                        std::thread::spawn(move || daemon_post(if rest { "/rest-off" } else { "/rest-on" }));
+                        tray_post(if rest { "/rest-off" } else { "/rest-on" }, "无法更改自动休眠设置");
                     }
                     "screen" => {
                         #[cfg(windows)]
@@ -1442,19 +1464,19 @@ fn main() {
                             std::thread::sleep(Duration::from_secs(1));
                             use windows_sys::Win32::Foundation::HWND;
                             use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
-                            unsafe {
-                                PostMessageW(0xffffusize as HWND, 0x0112, 0xF170, 2);
+                            if unsafe { PostMessageW(0xffffusize as HWND, 0x0112, 0xF170, 2) } == 0 {
+                                show_balloon_notification("关闭屏幕失败", "Windows 未接受关闭屏幕的请求。", true);
                             }
                         });
                     }
                     "browser" => {
                         if let Err(err) = open_url_in_browser(&daemon_ui_url()) {
-                            eprintln!("{err}");
+                            show_balloon_notification("无法打开浏览器", &err, true);
                         }
                     }
                     "log" => {
                         if let Err(err) = open_log_file() {
-                            eprintln!("{err}");
+                            show_balloon_notification("无法打开日志", &err, true);
                         }
                     }
                     "quit" => {
@@ -1522,7 +1544,9 @@ fn main() {
                             let tray_again = lines.get(8).map(|s| s.trim() == "1").unwrap_or(false);
                             let clip_on = lines.get(9).map(|s| s.trim() == "1").unwrap_or(false);
                             let rest_on = lines.get(10).map(|s| s.trim() == "1").unwrap_or(false);
-                            let off = mode == "off";
+                            let off = lines.get(11).map(|s| s.trim() == "1")
+                                .unwrap_or_else(|| pause_label == "恢复接收任务");
+                            let can_reconnect = lines.get(12).map(|s| s.trim() == "1").unwrap_or(!off);
 
                             if tray_again && mode != "busy" {
                                 let visible = handle
@@ -1586,16 +1610,20 @@ fn main() {
                             }
                             let _ = toggle_h.set_text(&pause_label);
                             let _ = toggle_h.set_enabled(true);
-                            let _ = reconnect_h.set_enabled(!off);
+                            let _ = reconnect_h.set_enabled(can_reconnect);
                             let _ = rest_h.set_enabled(true);
                             let _ = rest_h.set_checked(rest_on);
                             let _ = browser_h.set_enabled(true);
 
                             if let Some(on) = sync_auto {
-                                sync_autostart_registry(on);
+                                if let Err(err) = sync_autostart_registry(on) {
+                                    show_balloon_notification("登录自动启动设置未生效", &err, true);
+                                }
                             }
                             if let Some(on) = sync_link {
-                                sync_shortcuts(on);
+                                if let Err(err) = sync_shortcuts(on) {
+                                    show_balloon_notification("快捷方式设置未生效", &err, true);
+                                }
                             }
                             if notify_auth {
                                 show_balloon_notification(

@@ -9,6 +9,7 @@ import {
 } from '../anim';
 import { postAction } from '../api';
 import { SparkChart } from '../components/Charts';
+import { connectionState } from '../connection';
 import type { PageId } from '../components/Rail';
 import {
   elevateRestart,
@@ -42,7 +43,7 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
   const clipFillRef = useRef<HTMLElement>(null);
   const framed = isFramed();
 
-  const t = state.tunnel;
+  const { hasSsh, hasRelay, paused, relayActive, tunnel: t } = connectionState(state);
   const many = state.running.length;
   const j = many === 1 ? state.running[0] : null;
   const waiting = state.queued.length ? `，另有 ${state.queued.length} 个任务排队` : '';
@@ -63,9 +64,11 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
     idle: [
       '空闲',
       '等待服务器提交任务',
-      `已连接服务器，隧道于 ${t.since ? formatClock(t.since) : ''} 建立。服务器通过 daumhost 命令提交的任务会在这台电脑上运行。`
+      relayActive
+        ? '已通过 Relay 中继连接。服务器提交的任务会在这台电脑上运行。'
+        : `已连接服务器，隧道于 ${t.since ? formatClock(t.since) : ''} 建立。服务器通过 daumhost 命令提交的任务会在这台电脑上运行。`
     ],
-    connecting: ['连接中', '正在连接服务器', `ssh ${target}`],
+    connecting: ['连接中', '正在连接服务器', relayActive ? '正在连接 Relay 中继。' : `ssh ${target}`],
     retry: [
       '重连中',
       '无法连接服务器',
@@ -77,13 +80,13 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
       `${tunnelMsg ? `${tunnelMsg}。` : ''}自动连接须使用无需密码的密钥登录：请在终端中运行 ssh ${target}，确认无需输入密码即可登录，然后单击「重新连接」。`
     ],
     off: ['已暂停', '不接收任务', '隧道已关闭，服务器无法提交任务。单击「恢复接收任务」即可重新连接。'],
-    unset: ['未配置', '尚未填写服务器', '在「设置 → 连接」中填写服务器的 SSH 地址后，daumhost 会自动连接。']
+    unset: ['未配置', '尚未填写服务器', '在「设置 → 连接」中填写 SSH 地址或 Relay 中继后，daumhost 会自动连接。']
   };
 
   const [word, what, detail] = modeCopy[mode] ?? [mode, '', ''];
   const wordRef = useSwapAnim<HTMLHeadingElement>(word);
   const whatRef = useSwapAnim<HTMLParagraphElement>(what);
-  const toggleLabel = t.state === 'off' ? '恢复接收任务' : '暂停接收任务';
+  const toggleLabel = paused ? '恢复接收任务' : '暂停接收任务';
   const toggleRef = useRelabelAnim<HTMLButtonElement>(toggleLabel);
 
   const totalToday = state.today.done + state.today.failed;
@@ -185,7 +188,8 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
           <button
             type="button"
             id="reconnect"
-            hidden={gone || !['retry', 'auth', 'connecting'].includes(t.state)}
+            hidden={!['retry', 'auth', 'connecting'].includes(t.state)}
+            disabled={gone}
             className={t.state === 'auth' ? 'primary' : undefined}
             onClick={(e) => {
               const btn = e.currentTarget;
@@ -201,14 +205,14 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
             type="button"
             id="toggle"
             ref={toggleRef}
-            hidden={gone}
-            className={t.state === 'off' ? 'primary' : undefined}
+            disabled={gone}
+            className={paused ? 'primary' : undefined}
             onClick={(e) => {
               const btn = e.currentTarget;
               void act(
                 btn,
                 async () => {
-                  const next = await postAction<DaemonUiState>(t.state === 'off' ? '/resume' : '/pause');
+                  const next = await postAction<DaemonUiState>(paused ? '/resume' : '/pause');
                   onRefresh(next);
                 },
                 false
@@ -245,7 +249,7 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
         <button
           type="button"
           id="notice-go"
-          onClick={() => onNavigate(state.config.ssh.target ? 'workspaces' : 'connection')}
+          onClick={() => onNavigate(hasSsh || hasRelay ? 'workspaces' : 'connection')}
         >
           去填写
         </button>
@@ -373,14 +377,15 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
                         ? '正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。'
                         : state.elevate.on
                           ? '下次启动时会请求「用户账户控制」以管理员身份运行。'
-                          : '已关闭启动时自动提权，当前以普通权限运行。')}
+                          : '已关闭启动时自动提权。')}
                   </small>
                 </span>
                 <input
                   type="checkbox"
                   id="elevate"
                   role="switch"
-                  checked={flyingElevate ?? (state.elevate.admin || state.elevate.on)}
+                  checked={flyingElevate ?? state.elevate.on}
+                  disabled={gone || flyingElevate !== null}
                   onChange={async (e) => {
                     const on = e.target.checked;
                     setElevateNote('');

@@ -7,7 +7,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use daumhost_core::approval::strip_verbatim_prefix;
-use daumhost_core::config::{ManageMode, ShellRule, WorkspaceEntry};
+use daumhost_core::config::{AppConfig, ManageMode, ShellRule, WorkspaceEntry};
 use daumhost_core::protocol::MAX_CLIP_BYTES;
 use daumhost_core::workspace::within_path;
 use futures_util::StreamExt;
@@ -314,14 +314,35 @@ fn err_400(msg: impl ToString) -> Response {
         .into_response()
 }
 
+fn config_save_failed() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "无法保存本机设置，请确认配置目录可写后重试。" })),
+    )
+        .into_response()
+}
+
+fn change_config(
+    app: &DaemonApp,
+    change: impl FnOnce(&mut AppConfig) -> Result<(), &'static str>,
+) -> Result<(), Response> {
+    let mut rt = app.runtime.write().unwrap();
+    let mut next = rt.config.clone();
+    change(&mut next).map_err(err_400)?;
+    app.save_config_locked(&next).map_err(|_| config_save_failed())?;
+    rt.config = next;
+    Ok(())
+}
+
 async fn post_pause(State(st): State<UiState>, headers: HeaderMap) -> Response {
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.paused = true;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.paused = true;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.scheduler.set_accepting(false);
     st.app.shell_approvals.clear();
@@ -337,10 +358,11 @@ async fn post_resume(State(st): State<UiState>, headers: HeaderMap) -> Response 
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.paused = false;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.paused = false;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.scheduler.set_accepting(true);
     st.app.sync_tunnel_from_config();
@@ -413,26 +435,27 @@ async fn post_config(
     };
 
     let mut need_reconnect = false;
-    {
-        let mut rt = st.app.runtime.write().unwrap();
+    if let Err(response) = change_config(&st.app, |config| {
         if let Some((target, port, via)) = parsed_ssh {
-            if rt.config.ssh.target != target || rt.config.ssh.port != port || rt.config.ssh.via != via {
+            if config.ssh.target != target || config.ssh.port != port || config.ssh.via != via {
                 need_reconnect = true;
-                rt.config.ssh.target = target;
-                rt.config.ssh.port = port;
-                rt.config.ssh.via = via;
+                config.ssh.target = target;
+                config.ssh.port = port;
+                config.ssh.via = via;
             }
         }
         if let Some(relay) = patch.relay {
-            if rt.config.relay != relay {
+            if config.relay != relay {
                 need_reconnect = true;
-                rt.config.relay = relay;
+                config.relay = relay;
             }
         }
         if let Some(ws) = parsed_ws {
-            rt.config.workspaces = ws;
+            config.workspaces = ws;
         }
-        let _ = st.app.save_config_locked(&rt.config);
+        Ok(())
+    }) {
+        return response;
     }
     st.app.note("daumhost", "设置已保存");
     if need_reconnect {
@@ -457,10 +480,11 @@ async fn post_parallel(
     if !(1..=16).contains(&body.n) {
         return err_400("同时运行的任务数须为 1 到 16 之间的整数");
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.parallel = body.n;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.parallel = body.n;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.scheduler.set_limit(body.n);
     st.app.note("daumhost", &format!("同时运行的任务数：{}", body.n));
@@ -480,14 +504,17 @@ async fn post_shell_enabled(
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.shell.enabled = body.on;
+    if let Err(response) = change_config(&st.app, |config| {
+        config.shell.enabled = body.on;
         if !body.on {
-            rt.config.shell.yolo = false;
-            st.app.shell_approvals.clear();
+            config.shell.yolo = false;
         }
-        let _ = st.app.save_config_locked(&rt.config);
+        Ok(())
+    }) {
+        return response;
+    }
+    if !body.on {
+        st.app.shell_approvals.clear();
     }
     st.app.note("shell", if body.on { "Shell 任务：已开启" } else { "Shell 任务：已关闭" });
     Json(st.app.ui_state_json()).into_response()
@@ -501,13 +528,14 @@ async fn post_shell_yolo(
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        if body.on && (!st.app.admin || !rt.config.shell.enabled) {
-            return err_400("YOLO requires an elevated administrator daumhost and shell enabled");
+    if let Err(response) = change_config(&st.app, |config| {
+        if body.on && (!st.app.admin || !config.shell.enabled) {
+            return Err("YOLO requires an elevated administrator daumhost and shell enabled");
         }
-        rt.config.shell.yolo = body.on;
-        let _ = st.app.save_config_locked(&rt.config);
+        config.shell.yolo = body.on;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.note("shell", if body.on { "Shell 模式：YOLO" } else { "Shell 模式：auto" });
     Json(st.app.ui_state_json()).into_response()
@@ -534,10 +562,18 @@ async fn post_shell_decide(
         return err_400("approval expired or invalid");
     };
     if body.action == "remember" {
-        st.app.add_shell_rule(ShellRule {
+        let rule = ShellRule {
             command: pending.command.clone(),
             cwd: pending.cwd.clone(),
-        });
+        };
+        if let Err(response) = change_config(&st.app, |config| {
+            if !config.shell.rules.contains(&rule) {
+                config.shell.rules.push(rule);
+            }
+            Ok(())
+        }) {
+            return response;
+        }
     }
     if let Err(e) = st.app.shell_approvals.decide(&body.id, body.action.clone()) {
         return err_400(e);
@@ -565,13 +601,14 @@ async fn post_shell_remove(
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        if body.index >= rt.config.shell.rules.len() {
-            return err_400("rule no longer exists");
+    if let Err(response) = change_config(&st.app, |config| {
+        if body.index >= config.shell.rules.len() {
+            return Err("rule no longer exists");
         }
-        rt.config.shell.rules.remove(body.index);
-        let _ = st.app.save_config_locked(&rt.config);
+        config.shell.rules.remove(body.index);
+        Ok(())
+    }) {
+        return response;
     }
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
@@ -594,10 +631,11 @@ async fn post_manage(
         Ok(m) => m,
         Err(e) => return err_400(e),
     };
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.manage = parsed;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.manage = parsed;
+        Ok(())
+    }) {
+        return response;
     }
     if parsed != ManageMode::Ask {
         st.app.manage_approvals.clear();
@@ -638,10 +676,11 @@ async fn post_clipboard(
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.clipboard = body.on;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.clipboard = body.on;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.note("daumhost", if body.on { "同步剪贴板：已开启" } else { "同步剪贴板：已关闭" });
     Json(st.app.ui_state_json()).into_response()
@@ -710,10 +749,11 @@ async fn post_theme(
     if !matches!(body.name.as_str(), "plum" | "cream" | "teal") {
         return err_400("name must be plum, cream or teal");
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.theme = body.name;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.theme = body.name;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
@@ -727,10 +767,11 @@ async fn post_autostart(
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.autostart = body.on;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.autostart = body.on;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
@@ -744,10 +785,11 @@ async fn post_shortcut(
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.shortcut = body.on;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.shortcut = body.on;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
@@ -761,10 +803,11 @@ async fn post_autoupdate(
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.auto_update = body.on;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.auto_update = body.on;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.broadcast_state();
     Json(st.app.ui_state_json()).into_response()
@@ -774,10 +817,11 @@ async fn post_rest_on(State(st): State<UiState>, headers: HeaderMap) -> Response
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.rest = true;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.rest = true;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.sync_keep_awake();
     st.app.broadcast_state();
@@ -788,10 +832,11 @@ async fn post_rest_off(State(st): State<UiState>, headers: HeaderMap) -> Respons
     if let Err(c) = check_post_guard(&headers, &st.app, false) {
         return c.into_response();
     }
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        rt.config.rest = false;
-        let _ = st.app.save_config_locked(&rt.config);
+    if let Err(response) = change_config(&st.app, |config| {
+        config.rest = false;
+        Ok(())
+    }) {
+        return response;
     }
     st.app.sync_keep_awake();
     st.app.broadcast_state();
@@ -899,11 +944,18 @@ async fn post_update_channel(
     };
     {
         let mut rt = st.app.runtime.write().unwrap();
-        rt.config.update_channel = parsed;
+        if matches!(rt.update.state.as_str(), "checking" | "downloading" | "installing") {
+            return err_400("更新正在进行，请完成后再切换通道");
+        }
+        let mut next = rt.config.clone();
+        next.update_channel = parsed;
+        if st.app.save_config_locked(&next).is_err() {
+            return config_save_failed();
+        }
+        rt.config = next;
         rt.update.available = None;
         rt.update.state = "idle".into();
         rt.update.message = format!("更新通道已切换为 {}", parsed.as_str());
-        let _ = st.app.save_config_locked(&rt.config);
     }
     st.app.note("update", &format!("更新通道：{}", parsed.as_str()));
     Json(st.app.ui_state_json()).into_response()

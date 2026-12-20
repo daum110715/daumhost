@@ -5,6 +5,7 @@ import { ConfirmDialog, ShellReviewDialog, WsReviewDialog, type ConfirmState } f
 import { Lightbox, type LightboxItem } from './components/Lightbox';
 import { Rail, type PageId } from './components/Rail';
 import { Titlebar } from './components/Titlebar';
+import { connectionState } from './connection';
 import {
   applyThemeWithTransition,
   cssColorHex,
@@ -186,7 +187,8 @@ export function App() {
     if (!routedRef.current) {
       routedRef.current = true;
       if (!window.location.hash && next.missing.length) {
-        setPage(next.config.ssh.target ? 'workspaces' : 'connection');
+        const { hasSsh, hasRelay } = connectionState(next);
+        setPage(hasSsh || hasRelay ? 'workspaces' : 'connection');
       }
     }
   }, []);
@@ -309,15 +311,15 @@ export function App() {
     return () => mq.removeEventListener('change', onScheme);
   }, []);
 
-  const mode = !state
+  const connection = state ? connectionState(state) : null;
+  const t = connection?.tunnel;
+  const mode = !state || !t
     ? 'connecting'
     : gone
       ? 'gone'
       : state.running.length
         ? 'busy'
-        : state.tunnel.state === 'up'
-          ? 'idle'
-          : state.tunnel.state;
+        : t.state === 'up' ? 'idle' : t.state;
 
   useEffect(() => {
     document.body.dataset.mode = mode;
@@ -365,6 +367,9 @@ export function App() {
     setLbIndex(idx);
   };
 
+  useEffect(() => setShellError(''), [state?.shell.pending?.id]);
+  useEffect(() => setWsError(''), [state?.manage.pending?.id]);
+
   const handleShellDecide = async (action: 'deny' | 'once' | 'remember'): Promise<boolean> => {
     if (!state?.shell.pending) return false;
     setShellError('');
@@ -400,12 +405,11 @@ export function App() {
   };
 
   const galleryCount = state ? state.shelf.reduce((acc, g) => acc + g.files.length, 0) : 0;
-  const missingConnection = Boolean(state && !state.config.ssh.target);
+  const missingConnection = Boolean(connection && !connection.hasSsh && !connection.hasRelay);
   const missingWorkspaces = Boolean(
     state && state.workspaces.some((w) => w.missing.length > 0 || Boolean(w.error))
   );
 
-  const t = state?.tunnel;
   const secs = t?.retryAt ? Math.max(0, Math.ceil((t.retryAt - nowMs) / 1000)) : 0;
   const chipText = !state ? '正在启动' : (MODE_LABELS[mode] ?? mode);
   const chipSub = !state
@@ -415,11 +419,11 @@ export function App() {
         ? state.running[0].what
         : `${state.running.length} 个任务运行中`
       : mode === 'idle'
-        ? state.config.ssh.target || '已连接'
+        ? connection?.relayActive ? 'Relay 中继' : state.config.ssh.target || '已连接'
         : mode === 'connecting'
-          ? state.config.ssh.target
+          ? connection?.relayActive ? 'Relay 中继' : state.config.ssh.target
           : mode === 'retry'
-            ? `${secs} 秒后重新连接`
+            ? connection?.relayActive ? 'Relay 中继重连中' : `${secs} 秒后重新连接`
             : mode === 'auth'
               ? '无法用密钥登录服务器'
               : mode === 'off'
@@ -570,7 +574,7 @@ export function App() {
       />
 
       <WsReviewDialog
-        pending={state?.manage.pending ?? null}
+        pending={state?.shell.pending ? null : state?.manage.pending ?? null}
         behind={state?.manage.behind ?? 0}
         error={wsError}
         onDecide={handleWsDecide}

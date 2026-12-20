@@ -5,7 +5,7 @@ use daumhost_core::approval::{
     matches_shell_rule, new_manage_pending, new_shell_pending, shell_mode, strip_verbatim_prefix,
     validate_shell_request, ApprovalQueue, ManagePendingItem, OpenedFolders, ShellPendingItem,
 };
-use daumhost_core::config::{AppConfig, ManageMode, ShellRule, WorkspaceEntry};
+use daumhost_core::config::{AppConfig, ManageMode, WorkspaceEntry};
 use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
 use daumhost_core::update::{apply_github_update, check_github_releases, has_rollback_backup, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
 use daumhost_core::error::{CoreError, CoreResult};
@@ -377,7 +377,11 @@ impl DaemonApp {
 
     pub fn set_elevate(&self, on: bool) -> CoreResult<()> {
         if on {
-            let _ = fs::remove_file(&self.no_elevate_path);
+            if let Err(err) = fs::remove_file(&self.no_elevate_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err.into());
+                }
+            }
         } else {
             let _ = fs::create_dir_all(&self.data_dir);
             fs::write(&self.no_elevate_path, b"0")?;
@@ -524,9 +528,21 @@ impl DaemonApp {
 
     pub fn tray_text(&self) -> String {
         let tunnel = self.tunnel_state();
+        let relay = self.relay_status();
         let rt = self.runtime.read().unwrap();
+        let has_ssh = !rt.config.ssh.target.trim().is_empty();
+        let has_relay = rt.config.relay.enabled && !rt.config.relay.url.trim().is_empty();
+        let relay_active = has_relay && (!has_ssh || (relay.state == "up" && tunnel.state != "up"));
         let mode = if !rt.running_ui.is_empty() {
             "busy"
+        } else if rt.config.paused {
+            "off"
+        } else if relay_active {
+            match relay.state.as_str() {
+                "up" => "idle",
+                "error" | "denied" => "retry",
+                _ => "connecting",
+            }
         } else if tunnel.state == "up" {
             "idle"
         } else {
@@ -545,6 +561,7 @@ impl DaemonApp {
         };
         let tip_body = match mode {
             "busy" => busy_tip,
+            "idle" if relay_active => "空闲，已通过 Relay 中继连接".into(),
             "idle" => format!(
                 "空闲，已连接服务器（端口 {}）",
                 tunnel.port.unwrap_or(0)
@@ -556,7 +573,7 @@ impl DaemonApp {
             "unset" => "尚未配置服务器，请在设置中填写".into(),
             other => other.into(),
         };
-        let pause_label = if tunnel.state == "off" {
+        let pause_label = if rt.config.paused {
             "恢复接收任务"
         } else {
             "暂停接收任务"
@@ -606,6 +623,8 @@ impl DaemonApp {
             if rt.tray_again { "1" } else { "0" }.into(),
             if rt.config.clipboard { "1" } else { "0" }.into(),
             if rt.config.rest { "1" } else { "0" }.into(),
+            if rt.config.paused { "1" } else { "0" }.into(),
+            if !rt.config.paused && (has_ssh || has_relay) { "1" } else { "0" }.into(),
         ]
         .iter()
         .map(|s| sanitize(s))
@@ -2457,13 +2476,7 @@ impl DaemonApp {
         });
     }
 
-    pub fn add_shell_rule(&self, rule: ShellRule) {
-        let mut rt = self.runtime.write().unwrap();
-        if !rt.config.shell.rules.contains(&rule) {
-            rt.config.shell.rules.push(rule);
-            let _ = self.save_config_locked(&rt.config);
-        }
-    }
+
 }
 
 fn hostname_fallback() -> String {

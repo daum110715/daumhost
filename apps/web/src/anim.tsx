@@ -313,9 +313,10 @@ interface SegControlProps<T extends string> {
   value: T;
   options: Array<SegOption<T>>;
   onChange: (value: T, event: React.MouseEvent<HTMLButtonElement>) => void;
+  disabled?: boolean;
 }
 
-export function SegControl<T extends string>({ id, value, options, onChange }: SegControlProps<T>) {
+export function SegControl<T extends string>({ id, value, options, onChange, disabled }: SegControlProps<T>) {
   const groupRef = useRef<HTMLSpanElement>(null);
   const [knobStyle, setKnobStyle] = useState<React.CSSProperties>({});
   const firstRef = useRef(true);
@@ -366,6 +367,7 @@ export function SegControl<T extends string>({ id, value, options, onChange }: S
           key={opt.value}
           type="button"
           aria-pressed={value === opt.value}
+          disabled={disabled}
           onClick={(e) => onChange(opt.value, e)}
           {...opt.dataAttr}
         >

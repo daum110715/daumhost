@@ -40,7 +40,24 @@ function useHold(dialogRef: React.RefObject<HTMLDialogElement>, pendingId: strin
     return () => window.clearTimeout(t);
   }, [dialogRef, pendingId]);
 
-  return holding;
+  return Boolean(pendingId && (holding || shownRef.current !== pendingId));
+}
+
+function useDecisionGuard(holding: boolean) {
+  const sendingRef = useRef(false);
+  const [sending, setSending] = useState(false);
+  const decide = async (action: () => Promise<boolean>) => {
+    if (holding || sendingRef.current) return false;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      return await action();
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+  return { locked: holding || sending, decide };
 }
 
 interface ShellReviewDialogProps {
@@ -57,7 +74,7 @@ export function ShellReviewDialog({
   onDecide
 }: ShellReviewDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
-  const holding = useHold(ref, pending?.id ?? null);
+  const { locked, decide } = useDecisionGuard(useHold(ref, pending?.id ?? null));
 
   useEffect(() => {
     const d = ref.current;
@@ -74,7 +91,7 @@ export function ShellReviewDialog({
       aria-labelledby="shell-review-title"
       onCancel={(e) => {
         e.preventDefault();
-        void onDecide('deny');
+        void decide(() => onDecide('deny'));
       }}
     >
       <header>
@@ -104,23 +121,23 @@ export function ShellReviewDialog({
         </span>
         <button
           type="button"
-          disabled={holding}
-          onClick={(e) => void act(e.currentTarget, () => onDecide('deny'), false)}
+          disabled={locked}
+          onClick={(e) => void act(e.currentTarget, () => decide(() => onDecide('deny')), false)}
         >
           拒绝
         </button>
         <button
           type="button"
-          disabled={holding}
-          onClick={(e) => void act(e.currentTarget, () => onDecide('once'), false)}
+          disabled={locked}
+          onClick={(e) => void act(e.currentTarget, () => decide(() => onDecide('once')), false)}
         >
           仅本次允许
         </button>
         <button
           type="button"
           className="primary"
-          disabled={holding}
-          onClick={(e) => void act(e.currentTarget, () => onDecide('remember'), false)}
+          disabled={locked}
+          onClick={(e) => void act(e.currentTarget, () => decide(() => onDecide('remember')), false)}
         >
           允许并加入白名单
         </button>
@@ -145,7 +162,7 @@ const WS_TITLES: Record<string, string> = {
 
 export function WsReviewDialog({ pending, behind, error, onDecide }: WsReviewDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
-  const holding = useHold(ref, pending?.id ?? null);
+  const { locked, decide } = useDecisionGuard(useHold(ref, pending?.id ?? null));
 
   useEffect(() => {
     const d = ref.current;
@@ -170,7 +187,7 @@ export function WsReviewDialog({ pending, behind, error, onDecide }: WsReviewDia
       aria-labelledby="ws-review-title"
       onCancel={(e) => {
         e.preventDefault();
-        void onDecide('deny');
+        void decide(() => onDecide('deny'));
       }}
     >
       <header>
@@ -213,16 +230,16 @@ export function WsReviewDialog({ pending, behind, error, onDecide }: WsReviewDia
         </span>
         <button
           type="button"
-          disabled={holding}
-          onClick={(e) => void act(e.currentTarget, () => onDecide('deny'), false)}
+          disabled={locked}
+          onClick={(e) => void act(e.currentTarget, () => decide(() => onDecide('deny')), false)}
         >
           拒绝
         </button>
         <button
           type="button"
           className="primary"
-          disabled={holding}
-          onClick={(e) => void act(e.currentTarget, () => onDecide('allow'), false)}
+          disabled={locked}
+          onClick={(e) => void act(e.currentTarget, () => decide(() => onDecide('allow')), false)}
         >
           批准
         </button>
