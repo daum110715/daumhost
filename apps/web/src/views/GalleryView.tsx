@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { ticked } from '../anim';
+import { act } from '../anim';
 import { postAction } from '../api';
 import { formatDay, formatTook } from '../host';
 import type { LightboxItem } from '../components/Lightbox';
@@ -31,7 +31,7 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
       .map((f) => ({ ...f, cap: caption(f.name), what: g.what }))
   );
 
-  const firstPath = flatItems[0]?.path ?? groups[0]?.files[0]?.path;
+  const firstPath = flatItems[0]?.path ?? groups.find((group) => group.files.length)?.files[0]?.path;
 
   return (
     <section className="page" id="page-gallery">
@@ -44,11 +44,12 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
           type="button"
           className="link end"
           id="g-folder"
-          hidden={!groups.length}
+          hidden={!firstPath}
           onClick={(e) => {
             if (!firstPath) return;
-            ticked(e.currentTarget);
-            void postAction('/reveal', { path: firstPath, show: true }).catch(() => {});
+            void act(e.currentTarget, async () => {
+              await postAction('/reveal', { path: firstPath, show: true });
+            });
           }}
         >
           打开文件夹
@@ -85,7 +86,9 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
                         const idx = flatItems.findIndex((it) => it.path === f.path);
                         onOpenLightbox(flatItems, Math.max(0, idx), e.currentTarget.getBoundingClientRect());
                       } else {
-                        void postAction('/reveal', { path: f.path, show: false }).catch(() => {});
+                        void act(e.currentTarget, async () => {
+                          await postAction('/reveal', { path: f.path, show: false });
+                        });
                       }
                     }}
                   >

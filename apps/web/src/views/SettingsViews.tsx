@@ -6,15 +6,15 @@ import {
   SegControl,
   shook,
   startCollapse,
-  ticked,
   useRelabelAnim,
   useUnfold
 } from '../anim';
-import { postAction } from '../api';
+import { postAction, reportActionError } from '../api';
+import { connectionState } from '../connection';
 import type { ConfirmState } from '../components/Dialogs';
 import { SETTINGS_PAGES, type PageId } from '../components/Rail';
 import { formatAgo, formatClock, formatDay, formatUptime, isFramed, openLog } from '../host';
-import type { DaemonUiState, ThemeName } from '../types';
+import type { DaemonUiState } from '../types';
 
 interface SettingsSharedProps {
   state: DaemonUiState;
@@ -24,7 +24,7 @@ interface SettingsSharedProps {
   onNavigate: (page: PageId) => void;
   onRefresh: (s?: DaemonUiState) => void;
   onAsk: (opts: Omit<ConfirmState, 'resolve'>) => Promise<boolean>;
-  onThemePick: (theme: ThemeName, origin: [number, number]) => void;
+  onThemePick: (origin: [number, number]) => void;
 }
 
 function NarrowTabs({ page, onNavigate }: { page: PageId; onNavigate: (page: PageId) => void }) {
@@ -64,6 +64,7 @@ export function ConnectionView({
   const [relayUrl, setRelayUrl] = useState(state.config.relay.url);
   const [relayToken, setRelayToken] = useState(state.config.relay.token);
   const [relayStatus, setRelayStatus] = useState('');
+  const [relaySaving, setRelaySaving] = useState(false);
   const editingRef = useRef<Set<string>>(new Set());
   const statusTimerRef = useRef<number | null>(null);
 
@@ -125,6 +126,7 @@ export function ConnectionView({
       editingRef.current.delete('relay-token');
       return;
     }
+    setRelaySaving(true);
     try {
       const updated = await postAction<DaemonUiState>('/config', { relay: nextRelay });
       editingRef.current.delete('relay-url');
@@ -133,10 +135,14 @@ export function ConnectionView({
       setRelayStatus('已保存');
       window.setTimeout(() => setRelayStatus(''), 2200);
     } catch (err) {
+      setRelayEnabled(state.config.relay.enabled);
       setRelayStatus(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setRelaySaving(false);
     }
   };
 
+  const { hasSsh, hasRelay, paused } = connectionState(state);
   const t = state.tunnel;
   const secs = t.retryAt ? Math.max(0, Math.ceil((t.retryAt - nowMs) / 1000)) : 0;
   const tunnelMsg = t.message || t.error || '';
@@ -160,7 +166,7 @@ export function ConnectionView({
           ? `正在连接${t.port ? `，服务器端端口 ${t.port}` : ''}`
           : tunnelMsg;
 
-  const tunToggleLabel = t.state === 'off' ? '恢复接收任务' : '暂停接收任务';
+  const tunToggleLabel = paused ? '恢复接收任务' : '暂停接收任务';
   const tunToggleRef = useRelabelAnim<HTMLButtonElement>(tunToggleLabel);
 
   return (
@@ -239,19 +245,20 @@ export function ConnectionView({
 
       <section className="block">
         <div className="block-head">
-          <h3>隧道</h3>
+          <h3>连接控制</h3>
         </div>
         <div className="rows">
           <div className="row">
             <div className="text">
-              <b id="tun-state">{tunStateText}</b>
+              <b id="tun-state">{!hasSsh && hasRelay ? 'Relay 中继' : tunStateText}</b>
               <small id="tun-detail">{tunDetailText}</small>
             </div>
             <div className="ctl">
               <button
                 type="button"
                 id="tun-reconnect"
-                hidden={gone || ['off', 'unset'].includes(t.state)}
+                hidden={paused || (!hasSsh && !hasRelay)}
+                disabled={gone}
                 onClick={(e) => {
                   const btn = e.currentTarget;
                   void act(btn, async () => {
@@ -266,14 +273,15 @@ export function ConnectionView({
                 type="button"
                 id="tun-toggle"
                 ref={tunToggleRef}
-                hidden={gone || t.state === 'unset'}
-                className={t.state === 'off' ? 'primary' : undefined}
+                hidden={!paused && !hasSsh && !hasRelay}
+                disabled={gone}
+                className={paused ? 'primary' : undefined}
                 onClick={(e) => {
                   const btn = e.currentTarget;
                   void act(
                     btn,
                     async () => {
-                      const next = await postAction<DaemonUiState>(t.state === 'off' ? '/resume' : '/pause');
+                      const next = await postAction<DaemonUiState>(paused ? '/resume' : '/pause');
                       onRefresh(next);
                     },
                     false
@@ -304,6 +312,7 @@ export function ConnectionView({
                 type="checkbox"
                 role="switch"
                 checked={relayEnabled}
+                disabled={relaySaving}
                 onChange={(e) => {
                   const enabled = e.target.checked;
                   setRelayEnabled(enabled);
@@ -326,6 +335,7 @@ export function ConnectionView({
                 onBlur={() =>
                   void saveRelay({ ...state.config.relay, enabled: relayEnabled, url: relayUrl, token: relayToken })
                 }
+                onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
               />
             </label>
             <label className="field">
@@ -343,11 +353,12 @@ export function ConnectionView({
                 onBlur={() =>
                   void saveRelay({ ...state.config.relay, enabled: relayEnabled, url: relayUrl, token: relayToken })
                 }
+                onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
               />
             </label>
           </div>
         </div>
-        <p className="hint">
+        <p className="hint" role="status">
           {state.relay?.status.message || ''}
           {relayStatus ? ` ${relayStatus}` : ''}
         </p>
@@ -371,6 +382,8 @@ export function WorkspacesView({
   onAsk
 }: SettingsSharedProps) {
   const [adding, setAdding] = useState(false);
+  const [savingWorkspace, setSavingWorkspace] = useState(false);
+  const savingWorkspaceRef = useRef(false);
   const [newName, setNewName] = useState('');
   const [newPath, setNewPath] = useState('');
   const [newError, setNewError] = useState('');
@@ -397,6 +410,9 @@ export function WorkspacesView({
       if (btn) shook(btn);
       return;
     }
+    if (savingWorkspaceRef.current) return;
+    savingWorkspaceRef.current = true;
+    setSavingWorkspace(true);
     const nextWs = [...state.config.workspaces, { name: newName.trim(), path: trimmedPath, env: {} }];
     const newIndex = nextWs.length - 1;
     try {
@@ -411,6 +427,9 @@ export function WorkspacesView({
     } catch (err) {
       setNewError(err instanceof Error ? err.message : '添加失败');
       if (btn) shook(btn);
+    } finally {
+      savingWorkspaceRef.current = false;
+      setSavingWorkspace(false);
     }
   };
 
@@ -523,7 +542,7 @@ export function WorkspacesView({
             <div
               className={`panel wsc${i === arriveIdx ? ' arrive' : ''}`}
               data-i={i}
-              key={i}
+              key={seen?.name || w.name || w.path}
               ref={(el) => {
                 cardRefs.current[i] = el;
               }}
@@ -714,6 +733,7 @@ export function WorkspacesView({
                 type="button"
                 className="primary"
                 id="ws-new-add"
+                disabled={savingWorkspace}
                 onClick={(e) => void handleAdd(e.currentTarget)}
               >
                 添加
@@ -721,6 +741,7 @@ export function WorkspacesView({
               <button
                 type="button"
                 id="ws-new-cancel"
+                disabled={savingWorkspace}
                 onClick={() => {
                   setAdding(false);
                   setNewError('');
@@ -1073,8 +1094,11 @@ export function MachineView({
                 const origin: [number, number] = e.detail
                   ? [e.clientX, e.clientY]
                   : [r.left + r.width / 2, r.top + r.height / 2];
-                onThemePick(name, origin);
-                void postAction<DaemonUiState>('/theme', { name }).then(onRefresh).catch(() => {});
+                void act(e.currentTarget, async () => {
+                  const next = await postAction<DaemonUiState>('/theme', { name });
+                  onThemePick(origin);
+                  onRefresh(next);
+                }, false);
               }}
             />
           </div>
@@ -1146,12 +1170,15 @@ export function MachineView({
             id="autostart"
             role="switch"
             checked={flyingAuto ?? state.autostart}
+            disabled={flyingAuto !== null}
             onChange={async (e) => {
               const on = e.target.checked;
               setFlyingAuto(on);
               try {
                 const next = await postAction<DaemonUiState>('/autostart', { on });
                 onRefresh(next);
+              } catch {
+                // The request has already shown its error.
               } finally {
                 setFlyingAuto(null);
               }
@@ -1169,12 +1196,15 @@ export function MachineView({
             id="shortcut"
             role="switch"
             checked={flyingShort ?? state.shortcut}
+            disabled={flyingShort !== null}
             onChange={async (e) => {
               const on = e.target.checked;
               setFlyingShort(on);
               try {
                 const next = await postAction<DaemonUiState>('/shortcut', { on });
                 onRefresh(next);
+              } catch {
+                // The request has already shown its error.
               } finally {
                 setFlyingShort(null);
               }
@@ -1188,6 +1218,16 @@ export function MachineView({
 
 export function AboutView({ state, page, onNavigate, onRefresh }: SettingsSharedProps) {
   const [busy, setBusy] = useState(false);
+  const [restartRequested, setRestartRequested] = useState(false);
+  useEffect(() => {
+    if (!restartRequested) return;
+    const timer = window.setTimeout(() => {
+      setRestartRequested(false);
+      reportActionError(new Error('已请求重启，但尚未检测到后台重新连接。请先查看进程状态。'));
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [restartRequested]);
+  const busyRef = useRef(false);
   const [flyingUpdate, setFlyingUpdate] = useState<boolean | null>(null);
   const channel = state.updateChannel ?? state.config.updateChannel ?? 'stable';
   const u = state.update;
@@ -1203,18 +1243,25 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
     }[u.state] ?? u.message) + (u.at && !going ? `（${formatClock(u.at)}）` : '');
 
   const run = async (path: string, body?: unknown, sensitive = false, expectState = true) => {
+    if (busyRef.current || restartRequested) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const res = await postAction<DaemonUiState | { state?: DaemonUiState }>(path, body, sensitive);
-      if (!expectState) return;
+      if (!expectState) {
+        if ('ok' in res && res.ok === true) setRestartRequested(true);
+        else reportActionError(new Error('后台未确认重启，未自动重试。'));
+        return;
+      }
       if (res && typeof res === 'object' && 'state' in res && res.state) {
         onRefresh(res.state);
       } else if (res && typeof res === 'object' && 'tunnel' in res) {
         onRefresh(res as DaemonUiState);
       }
     } catch {
-      // daemon state carries error message
+      // postAction reports the error even if the daemon state never changed.
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -1241,6 +1288,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
             id="autoupdate"
             role="switch"
             checked={flyingUpdate ?? state.autoUpdate}
+            disabled={busy || going || restartRequested}
             onChange={async (e) => {
               const on = e.target.checked;
               setFlyingUpdate(on);
@@ -1261,6 +1309,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
           <div className="ctl">
             <SegControl
               value={channel}
+              disabled={busy || going || restartRequested}
               options={[
                 { value: 'stable', label: '稳定版' },
                 { value: 'preview', label: '预览版' }
@@ -1272,7 +1321,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
 
         <div className="row">
           <div className="text">
-            <b id="u-state">{uText}</b>
+            <b id="u-state" role="status">{restartRequested ? '已请求重启，等待后台重新连接…' : busy && !going ? '正在请求后台…' : uText}</b>
             <small id="version">
               {`当前版本 ${state.version.name}`}
               {state.version.at ? `，${fromGit ? '提交于' : '发布于'}${formatDay(state.version.at)}` : ''}
@@ -1284,7 +1333,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               type="button"
               id="u-check"
               className={going ? 'pending' : undefined}
-              disabled={busy || going}
+              disabled={busy || going || restartRequested}
               onClick={() => void run('/update/check')}
             >
               立即检查
@@ -1293,7 +1342,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               <button
                 type="button"
                 className="primary"
-                disabled={busy}
+                disabled={busy || going || restartRequested}
                 onClick={() => void run('/update/apply', undefined, true)}
               >
                 下载并安装 {u.available.version}
@@ -1303,7 +1352,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               <button
                 type="button"
                 className="primary"
-                disabled={busy}
+                disabled={busy || going || restartRequested}
                 onClick={() => void run('/update/restart', undefined, true, false)}
               >
                 重启应用
@@ -1312,7 +1361,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
             {u.rollback_version && (
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || going || restartRequested}
                 onClick={() => void run('/update/rollback', undefined, true)}
               >
                 回滚至 {u.rollback_version}
@@ -1331,14 +1380,10 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               type="button"
               id="log-open"
               onClick={(e) => {
-                ticked(e.currentTarget);
-                if (isFramed()) {
-                  void openLog().then((ok) => {
-                    if (!ok) void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
-                  });
-                } else {
-                  void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
-                }
+                void act(e.currentTarget, async () => {
+                  if (isFramed() && await openLog()) return;
+                  await postAction('/reveal', { path: state.paths.log, show: false });
+                });
               }}
             >
               打开日志

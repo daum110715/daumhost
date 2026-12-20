@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { isReducedMotion, OUT, ticked } from '../anim';
+import { useEffect, useRef, useState } from 'react';
+import { act, isReducedMotion, OUT } from '../anim';
 import { postAction } from '../api';
 import type { ShelfFile } from '../types';
 
@@ -47,6 +47,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
   const stageRef = useRef<HTMLDivElement>(null);
   const atRef = useRef<number>(-1);
   const openSeqRef = useRef(0);
+  const [failedItem, setFailedItem] = useState<LightboxItem | null>(null);
 
   useEffect(() => {
     const box = boxRef.current;
@@ -61,7 +62,6 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
     const side = box.hidden ? 0 : Math.sign(index - atRef.current);
     atRef.current = index;
     const media = document.createElement(VIDEO_RE.test(item.name) ? 'video' : 'img');
-    media.src = item.url;
     if (media instanceof HTMLVideoElement) {
       media.controls = true;
       media.autoplay = true;
@@ -89,6 +89,10 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
       { once: true }
     );
 
+    const onError = () => setFailedItem(item);
+    media.addEventListener('error', onError, { once: true });
+    media.src = item.url;
+
     const shown = stage.lastElementChild as HTMLElement | null;
     if (shown && side && !isReducedMotion()) {
       const anim = shown.animate(
@@ -109,6 +113,9 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
       box.hidden = false;
       requestAnimationFrame(() => box.classList.add('on'));
     }
+    return () => {
+      media.removeEventListener('error', onError);
+    };
   }, [open, index, item?.path]);
 
   const handleClose = () => {
@@ -117,7 +124,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
     if (!box || !stage) return;
     const seq = openSeqRef.current;
     box.classList.remove('on');
-    box.querySelector('video')?.pause();
+    box.querySelectorAll('video').forEach((video) => video.pause());
     const media = stage.lastElementChild as HTMLElement | null;
     const curItem = items[atRef.current];
     const tile = curItem
@@ -135,6 +142,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
       if (openSeqRef.current === seq && !box.classList.contains('on')) {
         box.hidden = true;
         stage.replaceChildren();
+        setFailedItem(null);
         onClose();
       }
     }, 420);
@@ -171,6 +179,9 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
     >
       <div className="lb-stage" id="lb-stage" ref={stageRef} />
       <div className="lb-bar">
+        {item && failedItem === item && (
+          <span role="alert">预览加载失败，可以用默认程序打开。</span>
+        )}
         <span id="lb-cap">{item ? `${item.what}：${item.cap}` : ''}</span>
         <span className="n num" id="lb-n">
           {open ? `${index + 1} / ${items.length}` : ''}
@@ -180,8 +191,9 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
           id="lb-open"
           onClick={(e) => {
             if (!item) return;
-            ticked(e.currentTarget);
-            void postAction('/reveal', { path: item.path, show: false }).catch(() => {});
+            void act(e.currentTarget, async () => {
+              await postAction('/reveal', { path: item.path, show: false });
+            });
           }}
         >
           用默认程序打开
@@ -191,8 +203,9 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
           id="lb-show"
           onClick={(e) => {
             if (!item) return;
-            ticked(e.currentTarget);
-            void postAction('/reveal', { path: item.path, show: true }).catch(() => {});
+            void act(e.currentTarget, async () => {
+              await postAction('/reveal', { path: item.path, show: true });
+            });
           }}
         >
           在文件夹中显示
@@ -203,6 +216,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
         className="lb-nav prev"
         id="lb-prev"
         aria-label="上一个"
+        hidden={items.length < 2}
         onClick={() => open && onChangeIndex((index - 1 + items.length) % items.length)}
       >
         <svg viewBox="0 0 16 16">
@@ -214,6 +228,7 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
         className="lb-nav next"
         id="lb-next"
         aria-label="下一个"
+        hidden={items.length < 2}
         onClick={() => open && onChangeIndex((index + 1) % items.length)}
       >
         <svg viewBox="0 0 16 16">

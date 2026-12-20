@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { drawRailIcon, ticked, useCountUp } from '../anim';
-import { getTauriWindow, openBrowser } from '../host';
+import { act, drawRailIcon, useCountUp } from '../anim';
+import { reportActionError } from '../api';
+import { openBrowser, runWindowAction } from '../host';
 
 export type PageId =
   | 'home'
@@ -141,10 +142,8 @@ export function Rail({
   const onRailMouseDown = (e: React.MouseEvent) => {
     if (!framed || e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button, input, a, label')) return;
-    const win = getTauriWindow();
-    if (!win) return;
-    if (e.detail === 2) void win.toggleMaximize().catch(() => {});
-    else void win.startDragging().catch(() => {});
+    if (e.detail === 2) void runWindowAction((win) => win.toggleMaximize(), '切换窗口大小');
+    else void runWindowAction((win) => win.startDragging(), '拖动窗口');
   };
 
   return (
@@ -278,8 +277,14 @@ export function Rail({
             aria-label="在浏览器中打开"
             title="在浏览器中打开"
             onClick={(e) => {
-              ticked(e.currentTarget);
-              openBrowser();
+              void act(e.currentTarget, async () => {
+                try {
+                  await openBrowser();
+                } catch (error) {
+                  reportActionError(error);
+                  return false;
+                }
+              });
             }}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">

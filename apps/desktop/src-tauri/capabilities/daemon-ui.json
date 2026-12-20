@@ -1,0 +1,20 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "daemon-ui",
+  "description": "Named IPC commands for the built-in Daumhost loopback UI.",
+  "windows": [
+    "main"
+  ],
+  "local": false,
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:7799/"
+    ]
+  },
+  "permissions": [
+    "allow-apply-window-look",
+    "allow-open-browser",
+    "allow-open-log",
+    "allow-elevate-restart"
+  ]
+}

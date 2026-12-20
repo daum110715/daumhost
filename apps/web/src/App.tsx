@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { installPressSpring } from './anim';
-import { fetchState, postAction } from './api';
+import { ACTION_ERROR, fetchState, postAction } from './api';
 import { ConfirmDialog, ShellReviewDialog, WsReviewDialog, type ConfirmState } from './components/Dialogs';
 import { Lightbox, type LightboxItem } from './components/Lightbox';
 import { Rail, type PageId } from './components/Rail';
 import { Titlebar } from './components/Titlebar';
+import { connectionState } from './connection';
 import {
   applyThemeWithTransition,
   cssColorHex,
@@ -14,7 +15,7 @@ import {
   tellWindowLook,
   themeOf
 } from './host';
-import type { DaemonUiState, FeedLine, ThemeName } from './types';
+import type { DaemonUiState, FeedLine } from './types';
 import { FeedView } from './views/FeedView';
 import { GalleryView } from './views/GalleryView';
 import { HomeView } from './views/HomeView';
@@ -80,6 +81,7 @@ function initialPage(): PageId {
 export function App() {
   const [state, setState] = useState<DaemonUiState | null>(null);
   const [gone, setGone] = useState(false);
+  const [actionError, setActionError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [page, setPage] = useState<PageId>(initialPage);
   const [feed, setFeed] = useState<FeedLine[]>([]);
@@ -97,9 +99,16 @@ export function App() {
   const routedRef = useRef(false);
   const servedRef = useRef<string | null>(null);
   const mainRef = useRef<HTMLElement>(null);
+  const refreshStateRef = useRef<() => void>(() => {});
   const confirmOpenRef = useRef(false);
 
   useEffect(() => installPressSpring(), []);
+
+  useEffect(() => {
+    const onError = (e: Event) => setActionError((e as CustomEvent<string>).detail);
+    window.addEventListener(ACTION_ERROR, onError);
+    return () => window.removeEventListener(ACTION_ERROR, onError);
+  }, []);
 
   useEffect(() => {
     const onHash = () => setPage(fromHash() ?? 'home');
@@ -178,7 +187,8 @@ export function App() {
     if (!routedRef.current) {
       routedRef.current = true;
       if (!window.location.hash && next.missing.length) {
-        setPage(next.config.ssh.target ? 'workspaces' : 'connection');
+        const { hasSsh, hasRelay } = connectionState(next);
+        setPage(hasSsh || hasRelay ? 'workspaces' : 'connection');
       }
     }
   }, []);
@@ -189,9 +199,7 @@ export function App() {
         applyState(s);
         return;
       }
-      void fetchState()
-        .then(applyState)
-        .catch(() => setGone(true));
+      refreshStateRef.current();
     },
     [applyState]
   );
@@ -203,7 +211,31 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    refresh();
+    let request: AbortController | null = null;
+    let streamHasState = false;
+    const readState = () => {
+      if (request) return;
+      const current = new AbortController();
+      request = current;
+      const deadline = window.setTimeout(() => current.abort(), 5000);
+      void fetchState(current.signal)
+        .then((next) => {
+          if (request === current) applyState(next);
+        })
+        .catch(() => {
+          // A broken event stream doesn't mean ordinary requests are unavailable.
+          if (request === current && !streamHasState) setGone(true);
+        })
+        .finally(() => {
+          window.clearTimeout(deadline);
+          if (request === current) request = null;
+        });
+    };
+    refreshStateRef.current = readState;
+    readState();
+    const poll = window.setInterval(() => {
+      if (!streamHasState) readState();
+    }, 2500);
     const es = new EventSource('/events');
     es.onopen = () => {
       setFeed([]);
@@ -212,6 +244,11 @@ export function App() {
     es.onmessage = (e) => {
       try {
         const next = JSON.parse(e.data) as DaemonUiState;
+        if (!next?.tunnel || !next.config) return;
+        streamHasState = true;
+        const previous = request;
+        request = null;
+        previous?.abort();
         applyState(next);
       } catch {
         // ignore malformed state events
@@ -253,9 +290,19 @@ export function App() {
         // ignore malformed feed lines
       }
     });
-    es.onerror = () => setGone(true);
-    return () => es.close();
-  }, [applyState, refresh]);
+    es.onerror = () => {
+      streamHasState = false;
+      readState();
+    };
+    return () => {
+      refreshStateRef.current = () => {};
+      window.clearInterval(poll);
+      const previous = request;
+      request = null;
+      previous?.abort();
+      es.close();
+    };
+  }, [applyState]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -264,15 +311,15 @@ export function App() {
     return () => mq.removeEventListener('change', onScheme);
   }, []);
 
-  const mode = !state
+  const connection = state ? connectionState(state) : null;
+  const t = connection?.tunnel;
+  const mode = !state || !t
     ? 'connecting'
     : gone
       ? 'gone'
       : state.running.length
         ? 'busy'
-        : state.tunnel.state === 'up'
-          ? 'idle'
-          : state.tunnel.state;
+        : t.state === 'up' ? 'idle' : t.state;
 
   useEffect(() => {
     document.body.dataset.mode = mode;
@@ -298,9 +345,8 @@ export function App() {
     fn(ok);
   };
 
-  const onThemePick = (theme: ThemeName, origin: [number, number]) => {
+  const onThemePick = (origin: [number, number]) => {
     themeOriginRef.current = origin;
-    applyThemeWithTransition(theme, origin, false);
   };
 
   const handleOpenKept = (path: string, fromRect: DOMRect) => {
@@ -320,6 +366,9 @@ export function App() {
     setLbItems(flat);
     setLbIndex(idx);
   };
+
+  useEffect(() => setShellError(''), [state?.shell.pending?.id]);
+  useEffect(() => setWsError(''), [state?.manage.pending?.id]);
 
   const handleShellDecide = async (action: 'deny' | 'once' | 'remember'): Promise<boolean> => {
     if (!state?.shell.pending) return false;
@@ -356,12 +405,11 @@ export function App() {
   };
 
   const galleryCount = state ? state.shelf.reduce((acc, g) => acc + g.files.length, 0) : 0;
-  const missingConnection = Boolean(state && !state.config.ssh.target);
+  const missingConnection = Boolean(connection && !connection.hasSsh && !connection.hasRelay);
   const missingWorkspaces = Boolean(
     state && state.workspaces.some((w) => w.missing.length > 0 || Boolean(w.error))
   );
 
-  const t = state?.tunnel;
   const secs = t?.retryAt ? Math.max(0, Math.ceil((t.retryAt - nowMs) / 1000)) : 0;
   const chipText = !state ? '正在启动' : (MODE_LABELS[mode] ?? mode);
   const chipSub = !state
@@ -371,11 +419,11 @@ export function App() {
         ? state.running[0].what
         : `${state.running.length} 个任务运行中`
       : mode === 'idle'
-        ? state.config.ssh.target || '已连接'
+        ? connection?.relayActive ? 'Relay 中继' : state.config.ssh.target || '已连接'
         : mode === 'connecting'
-          ? state.config.ssh.target
+          ? connection?.relayActive ? 'Relay 中继' : state.config.ssh.target
           : mode === 'retry'
-            ? `${secs} 秒后重新连接`
+            ? connection?.relayActive ? 'Relay 中继重连中' : `${secs} 秒后重新连接`
             : mode === 'auth'
               ? '无法用密钥登录服务器'
               : mode === 'off'
@@ -420,7 +468,12 @@ export function App() {
           {!state ? (
             <section className="page">
               <div className="state">
-                <h2 className="state-word">…</h2>
+                <h2 className="state-word">{gone ? '后台未连接' : '正在启动…'}</h2>
+                {gone && (
+                  <div className="actions">
+                    <button type="button" onClick={() => refresh()}>重试连接</button>
+                  </div>
+                )}
               </div>
             </section>
           ) : (
@@ -521,13 +574,20 @@ export function App() {
       />
 
       <WsReviewDialog
-        pending={state?.manage.pending ?? null}
+        pending={state?.shell.pending ? null : state?.manage.pending ?? null}
         behind={state?.manage.behind ?? 0}
         error={wsError}
         onDecide={handleWsDecide}
       />
 
       <ConfirmDialog state={confirmState} onClose={handleConfirmClose} />
+
+      {actionError && (
+        <div className="action-error">
+          <span role="alert">{actionError}</span>
+          <button type="button" className="link" onClick={() => setActionError('')}>关闭提示</button>
+        </div>
+      )}
 
       <Lightbox
         items={lbItems}

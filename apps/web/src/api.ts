@@ -10,15 +10,24 @@ function getLocalToken(): string {
   return window.__DAUMHOST_LOCAL_TOKEN__ ?? '';
 }
 
-export async function fetchState(): Promise<DaemonUiState> {
-  const res = await fetch('/state', { cache: 'no-store' });
+export const ACTION_ERROR = 'daumhost:action-error';
+
+export function reportActionError(error: unknown): void {
+  const message = error instanceof Error ? error.message : '操作失败，请重试。';
+  window.dispatchEvent(new CustomEvent<string>(ACTION_ERROR, { detail: message }));
+}
+
+export async function fetchState(signal?: AbortSignal): Promise<DaemonUiState> {
+  const res = await fetch('/state', { cache: 'no-store', signal });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  return res.json();
+  const state = await res.json() as DaemonUiState;
+  if (!state?.tunnel || !state.config) throw new Error('后台返回了无效状态');
+  return state;
 }
 
-export async function postAction<T = DaemonUiState>(
+async function requestAction<T = DaemonUiState>(
   path: string,
   body?: unknown,
   sensitive = false
@@ -38,22 +47,42 @@ export async function postAction<T = DaemonUiState>(
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
   const text = await res.text();
-  let data: Record<string, unknown> = {};
+  let data: Record<string, unknown> | null = null;
   if (text) {
     try {
-      data = JSON.parse(text) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      }
     } catch {
-      data = {};
+      // HTTP failures can have an empty or non-JSON response.
     }
   }
   if (!res.ok) {
     if (res.status === 403 && sensitive) {
       throw new Error('daumhost 拒绝了这个请求：窗口的授权已失效，请重新打开窗口后再试');
     }
-    const errMsg = typeof data.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
+    const errMsg = typeof data?.error === 'string' && data.error ? data.error : `HTTP ${res.status}`;
     throw new Error(errMsg);
   }
+  if (!data) throw new Error('后台返回了无法识别的响应，请重新打开页面后再试。');
   return data as T;
+}
+
+export async function postAction<T = DaemonUiState>(
+  path: string,
+  body?: unknown,
+  sensitive = false
+): Promise<T> {
+  try {
+    return await requestAction<T>(path, body, sensitive);
+  } catch (error) {
+    const reason = error instanceof TypeError
+      ? new Error('无法连接 daumhost 后台，请确认它仍在运行后重试。')
+      : error;
+    reportActionError(reason);
+    throw reason;
+  }
 }
 
 export function formatBytes(bytes: number): string {

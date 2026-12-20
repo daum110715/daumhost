@@ -1,3 +1,4 @@
+import { reportActionError } from './api';
 import type { ThemeName } from './types';
 
 export type ResizeEdge =
@@ -50,6 +51,19 @@ export function getTauriWindow(): TauriWindowHandle | null {
   }
 }
 
+export async function runWindowAction(
+  action: (win: TauriWindowHandle) => Promise<void>,
+  description: string
+): Promise<void> {
+  try {
+    const win = getTauriWindow();
+    if (!win) throw new Error('桌面窗口接口不可用');
+    await action(win);
+  } catch {
+    reportActionError(new Error(`无法${description}，请在 daumhost 桌面窗口重试。`));
+  }
+}
+
 export function isFramed(): boolean {
   return Boolean(getTauriWindow() || window.__TAURI_INTERNALS__);
 }
@@ -89,23 +103,27 @@ export function paintFavicon(color: string): void {
   link.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-export function tellWindowLook(): void {
+export function tellWindowLook(userRequested = false): void {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke) return;
   const dark = getComputedStyle(document.documentElement).colorScheme === 'dark';
   const ground = cssColorHex('var(--ground)');
   const edge = cssColorHex('var(--line)');
   const tones = ['busy', 'ok', 'wait', 'bad', 'off'].map((name) => cssColorHex(`var(--${name})`));
-  void invoke('apply_window_look', { dark, ground, edge, tones }).catch(() => {});
+  void invoke('apply_window_look', { dark, ground, edge, tones }).catch(() => {
+    if (userRequested) reportActionError(new Error('页面主题已切换，桌面窗口外观未能同步。'));
+  });
 }
 
-export function openBrowser(): void {
+export async function openBrowser(): Promise<void> {
   const invoke = window.__TAURI__?.core?.invoke;
-  if (invoke) {
-    void invoke('open_browser').catch(() => window.open(window.location.href, '_blank'));
-    return;
+  if (!invoke) throw new Error('桌面接口不可用，无法打开浏览器。');
+  try {
+    await invoke('open_browser');
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`无法打开浏览器：${detail}`);
   }
-  window.open(window.location.href, '_blank');
 }
 
 export function openLog(): Promise<boolean> {
@@ -154,12 +172,12 @@ export function applyThemeWithTransition(
 ): void {
   const root = document.documentElement;
   if (root.dataset.theme === nextTheme) {
-    if (isInitial) tellWindowLook();
+    if (isInitial || origin) tellWindowLook(origin !== null);
     return;
   }
   const apply = () => {
     root.dataset.theme = nextTheme;
-    tellWindowLook();
+    tellWindowLook(origin !== null);
   };
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const docWithVT = document as Document & {
