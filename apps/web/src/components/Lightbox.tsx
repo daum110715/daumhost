@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { isReducedMotion, OUT, ticked } from '../anim';
+import { act, isReducedMotion, OUT } from '../anim';
 import { postAction } from '../api';
 import type { ShelfFile } from '../types';
 
@@ -180,8 +180,9 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
           id="lb-open"
           onClick={(e) => {
             if (!item) return;
-            ticked(e.currentTarget);
-            void postAction('/reveal', { path: item.path, show: false }).catch(() => {});
+            void act(e.currentTarget, async () => {
+              await postAction('/reveal', { path: item.path, show: false });
+            });
           }}
         >
           用默认程序打开
@@ -191,8 +192,9 @@ export function Lightbox({ items, index, fromRect, onChangeIndex, onClose }: Lig
           id="lb-show"
           onClick={(e) => {
             if (!item) return;
-            ticked(e.currentTarget);
-            void postAction('/reveal', { path: item.path, show: true }).catch(() => {});
+            void act(e.currentTarget, async () => {
+              await postAction('/reveal', { path: item.path, show: true });
+            });
           }}
         >
           在文件夹中显示

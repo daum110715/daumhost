@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   act,
   SegmentedStrip,
-  ticked,
   useCountUp,
   useRelabelAnim,
   useSwapAnim,
@@ -411,6 +410,9 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
                         if (res === 'ok') return true;
                         if (res === 'busy') setElevateNote('当前有任务正在运行，请等待结束后再重新启动。');
                         else if (res === 'cancelled') setElevateNote('已取消「用户账户控制」授权。');
+                        else if (res === 'unavailable') {
+                          setElevateNote('桌面后台还未就绪或由其他窗口启动。可以完全退出 daumhost，再从启动图标选择「以管理员身份运行」。');
+                        }
                         else setElevateNote(`无法以管理员身份重新启动（${res}）。`);
                         return false;
                       },
@@ -480,7 +482,7 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
                     }
                     onClick={() => toggleJob(job.id)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                         e.preventDefault();
                         toggleJob(job.id);
                       }
@@ -516,8 +518,9 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
                           <button
                             type="button"
                             onClick={(e) => {
-                              ticked(e.currentTarget);
-                              void postAction('/reveal', { path: kept[0], show: true }).catch(() => {});
+                              void act(e.currentTarget, async () => {
+                                await postAction('/reveal', { path: kept[0], show: true });
+                              });
                             }}
                           >
                             在文件夹中显示

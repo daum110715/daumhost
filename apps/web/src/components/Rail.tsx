@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { drawRailIcon, ticked, useCountUp } from '../anim';
+import { act, drawRailIcon, useCountUp } from '../anim';
+import { reportActionError } from '../api';
 import { getTauriWindow, openBrowser } from '../host';
 
 export type PageId =
@@ -278,8 +279,14 @@ export function Rail({
             aria-label="在浏览器中打开"
             title="在浏览器中打开"
             onClick={(e) => {
-              ticked(e.currentTarget);
-              openBrowser();
+              void act(e.currentTarget, async () => {
+                try {
+                  await openBrowser();
+                } catch (error) {
+                  reportActionError(error);
+                  return false;
+                }
+              });
             }}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { ticked } from '../anim';
+import { act } from '../anim';
 import { postAction } from '../api';
 import { formatDay, formatTook } from '../host';
 import type { LightboxItem } from '../components/Lightbox';
@@ -47,8 +47,9 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
           hidden={!groups.length}
           onClick={(e) => {
             if (!firstPath) return;
-            ticked(e.currentTarget);
-            void postAction('/reveal', { path: firstPath, show: true }).catch(() => {});
+            void act(e.currentTarget, async () => {
+              await postAction('/reveal', { path: firstPath, show: true });
+            });
           }}
         >
           打开文件夹
@@ -85,7 +86,9 @@ export function GalleryView({ groups, onOpenLightbox }: GalleryViewProps) {
                         const idx = flatItems.findIndex((it) => it.path === f.path);
                         onOpenLightbox(flatItems, Math.max(0, idx), e.currentTarget.getBoundingClientRect());
                       } else {
-                        void postAction('/reveal', { path: f.path, show: false }).catch(() => {});
+                        void act(e.currentTarget, async () => {
+                          await postAction('/reveal', { path: f.path, show: false });
+                        });
                       }
                     }}
                   >

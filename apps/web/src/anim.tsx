@@ -82,21 +82,26 @@ export function shook(node: HTMLElement | null): void {
   );
 }
 
+const inFlightButtons = new WeakSet<HTMLElement>();
+
 export async function act(
   button: HTMLElement | null,
   run: () => Promise<boolean | void>,
   tick = true
 ): Promise<boolean> {
-  if (!button || button.classList.contains('pending')) return false;
+  if (!button || inFlightButtons.has(button)) return false;
+  inFlightButtons.add(button);
   const slow = window.setTimeout(() => button.classList.add('pending'), 150);
   let ok = false;
   try {
     ok = (await run()) !== false;
   } catch {
     ok = false;
+  } finally {
+    inFlightButtons.delete(button);
+    window.clearTimeout(slow);
+    button.classList.remove('pending');
   }
-  window.clearTimeout(slow);
-  button.classList.remove('pending');
   if (!ok) shook(button);
   else if (tick) ticked(button);
   return ok;

@@ -99,13 +99,15 @@ export function tellWindowLook(): void {
   void invoke('apply_window_look', { dark, ground, edge, tones }).catch(() => {});
 }
 
-export function openBrowser(): void {
+export async function openBrowser(): Promise<void> {
   const invoke = window.__TAURI__?.core?.invoke;
-  if (invoke) {
-    void invoke('open_browser').catch(() => window.open(window.location.href, '_blank'));
-    return;
+  if (!invoke) throw new Error('桌面接口不可用，无法打开浏览器。');
+  try {
+    await invoke('open_browser');
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`无法打开浏览器：${detail}`);
   }
-  window.open(window.location.href, '_blank');
 }
 
 export function openLog(): Promise<boolean> {

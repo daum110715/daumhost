@@ -311,14 +311,15 @@ fn run_ps_hidden(script: &str) {
         .spawn();
 }
 
-fn open_url_in_browser(url: &str) {
+fn open_local_target(target: &std::ffi::OsStr) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = format!("{url}\0").encode_utf16().collect();
-        unsafe {
+        let target: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
+        let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 op.as_ptr(),
@@ -326,42 +327,43 @@ fn open_url_in_browser(url: &str) {
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
-            );
+            )
+        } as isize;
+        if result <= 32 {
+            return Err(format!("Windows 无法打开目标（错误 {result}）。"));
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("无法打开目标：{e}"))?;
     }
+    Ok(())
 }
 
-fn open_log_file() {
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    open_local_target(std::ffi::OsStr::new(url))
+}
+
+fn open_log_file() -> Result<(), String> {
     let path = resolve_log_path();
-    let _ = std::fs::create_dir_all(path.parent().unwrap_or_else(|| std::path::Path::new(".")));
     if !path.exists() {
-        let _ = std::fs::write(&path, "");
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = format!("{}\0", path.display()).encode_utf16().collect();
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            );
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let result = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path);
+        if let Err(err) = result {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err.to_string());
+            }
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("xdg-open").arg(&path).spawn();
-    }
+    open_local_target(path.as_os_str())
 }
 
 #[cfg(windows)]
@@ -1157,19 +1159,40 @@ fn apply_window_look(
 }
 
 #[tauri::command]
-fn open_browser() {
-    open_url_in_browser(&daemon_ui_url());
+fn open_browser() -> Result<(), String> {
+    open_url_in_browser(&daemon_ui_url())
 }
 
 #[tauri::command]
-fn open_log() {
-    open_log_file();
+fn open_log() -> Result<(), String> {
+    open_log_file()
 }
 
 #[tauri::command]
 fn elevate_restart(app: AppHandle, window: WebviewWindow) -> String {
-    if let Some(state) = app.try_state::<DaemonSupervisor>() {
-        if state.tray_rt.lock().unwrap().mode == "busy" {
+    // Only this desktop's own loopback page may request the fixed UAC relaunch.
+    let allowed_view = window.label() == "main" && window.url().ok().is_some_and(|url| {
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port_or_known_default() == Some(daemon_ui_port())
+            && url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+    });
+    let Some(state) = app.try_state::<DaemonSupervisor>() else {
+        return "unavailable".into();
+    };
+    if !allowed_view || !state.child.lock().unwrap().as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    {
+        return "unavailable".into();
+    }
+    {
+        let tray = state.tray_rt.lock().unwrap();
+        if !tray.up {
+            return "unavailable".into();
+        }
+        if tray.mode == "busy" {
             return "busy".into();
         }
     }
@@ -1424,8 +1447,16 @@ fn main() {
                             }
                         });
                     }
-                    "browser" => open_url_in_browser(&daemon_ui_url()),
-                    "log" => open_log_file(),
+                    "browser" => {
+                        if let Err(err) = open_url_in_browser(&daemon_ui_url()) {
+                            eprintln!("{err}");
+                        }
+                    }
+                    "log" => {
+                        if let Err(err) = open_log_file() {
+                            eprintln!("{err}");
+                        }
+                    }
                     "quit" => {
                         if confirm_quit_if_busy(app) {
                             graceful_quit(app);

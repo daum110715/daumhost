@@ -6,7 +6,6 @@ import {
   SegControl,
   shook,
   startCollapse,
-  ticked,
   useRelabelAnim,
   useUnfold
 } from '../anim';
@@ -14,7 +13,7 @@ import { postAction } from '../api';
 import type { ConfirmState } from '../components/Dialogs';
 import { SETTINGS_PAGES, type PageId } from '../components/Rail';
 import { formatAgo, formatClock, formatDay, formatUptime, isFramed, openLog } from '../host';
-import type { DaemonUiState, ThemeName } from '../types';
+import type { DaemonUiState } from '../types';
 
 interface SettingsSharedProps {
   state: DaemonUiState;
@@ -24,7 +23,7 @@ interface SettingsSharedProps {
   onNavigate: (page: PageId) => void;
   onRefresh: (s?: DaemonUiState) => void;
   onAsk: (opts: Omit<ConfirmState, 'resolve'>) => Promise<boolean>;
-  onThemePick: (theme: ThemeName, origin: [number, number]) => void;
+  onThemePick: (origin: [number, number]) => void;
 }
 
 function NarrowTabs({ page, onNavigate }: { page: PageId; onNavigate: (page: PageId) => void }) {
@@ -1073,8 +1072,11 @@ export function MachineView({
                 const origin: [number, number] = e.detail
                   ? [e.clientX, e.clientY]
                   : [r.left + r.width / 2, r.top + r.height / 2];
-                onThemePick(name, origin);
-                void postAction<DaemonUiState>('/theme', { name }).then(onRefresh).catch(() => {});
+                void act(e.currentTarget, async () => {
+                  const next = await postAction<DaemonUiState>('/theme', { name });
+                  onThemePick(origin);
+                  onRefresh(next);
+                }, false);
               }}
             />
           </div>
@@ -1152,6 +1154,8 @@ export function MachineView({
               try {
                 const next = await postAction<DaemonUiState>('/autostart', { on });
                 onRefresh(next);
+              } catch {
+                // The request has already shown its error.
               } finally {
                 setFlyingAuto(null);
               }
@@ -1175,6 +1179,8 @@ export function MachineView({
               try {
                 const next = await postAction<DaemonUiState>('/shortcut', { on });
                 onRefresh(next);
+              } catch {
+                // The request has already shown its error.
               } finally {
                 setFlyingShort(null);
               }
@@ -1331,14 +1337,10 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               type="button"
               id="log-open"
               onClick={(e) => {
-                ticked(e.currentTarget);
-                if (isFramed()) {
-                  void openLog().then((ok) => {
-                    if (!ok) void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
-                  });
-                } else {
-                  void postAction('/reveal', { path: state.paths.log, show: false }).catch(() => {});
-                }
+                void act(e.currentTarget, async () => {
+                  if (isFramed() && await openLog()) return;
+                  await postAction('/reveal', { path: state.paths.log, show: false });
+                });
               }}
             >
               打开日志

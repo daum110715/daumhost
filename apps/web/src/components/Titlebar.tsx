@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { isReducedMotion, OUT } from '../anim';
+import { reportActionError } from '../api';
 import { getTauriWindow, type ResizeEdge } from '../host';
 
 interface TitlebarProps {
@@ -55,6 +56,14 @@ export function Titlebar({ framed }: TitlebarProps) {
   if (!framed) return null;
 
   const win = getTauriWindow();
+  const windowAction = async (action: 'minimize' | 'toggleMaximize' | 'hide') => {
+    try {
+      if (!win) throw new Error('桌面窗口接口不可用，请重新打开 daumhost。');
+      await win[action]();
+    } catch {
+      reportActionError(new Error('无法操作桌面窗口，请重新打开 daumhost 后再试。'));
+    }
+  };
 
   const onResizeDown = (edge: string) => (e: React.MouseEvent) => {
     if (e.button !== 0 || maximized) return;
@@ -85,7 +94,7 @@ export function Titlebar({ framed }: TitlebarProps) {
           className="tb"
           id="tb-min"
           aria-label="最小化"
-          onClick={() => win && void win.minimize().catch(() => {})}
+          onClick={() => void windowAction('minimize')}
         >
           <svg viewBox="0 0 10 10" aria-hidden="true">
             <path d="M0 5.5h10" />
@@ -96,7 +105,7 @@ export function Titlebar({ framed }: TitlebarProps) {
           className="tb"
           id="tb-max"
           aria-label={maximized ? '向下还原' : '最大化'}
-          onClick={() => win && void win.toggleMaximize().catch(() => {})}
+          onClick={() => void windowAction('toggleMaximize')}
         >
           <svg ref={maxSvgRef} viewBox="0 0 10 10" aria-hidden="true">
             <path
@@ -110,7 +119,7 @@ export function Titlebar({ framed }: TitlebarProps) {
           className="tb close"
           id="tb-close"
           aria-label="关闭"
-          onClick={() => win && void win.hide().catch(() => {})}
+          onClick={() => void windowAction('hide')}
         >
           <svg viewBox="0 0 10 10" aria-hidden="true">
             <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />

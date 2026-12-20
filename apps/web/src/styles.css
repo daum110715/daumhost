@@ -236,6 +236,23 @@
         margin: 0;
       }
 
+      .action-error {
+        position: fixed;
+        bottom: 18px;
+        right: 18px;
+        z-index: 60;
+        max-width: min(32rem, calc(100vw - 36px));
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 12px;
+        border: 1px solid var(--line);
+        border-radius: var(--r-ctl);
+        background: var(--surface);
+        color: var(--bad);
+        overflow-wrap: anywhere;
+      }
+
       /* ——— controls ——— */
       button {
         padding: 6px 14px;

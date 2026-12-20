@@ -827,7 +827,9 @@ async fn post_reveal(
     if !keep_ok && !log_ok {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let _ = st.app.platform.reveal_path(&p_clean, body.show);
+    if let Err(e) = st.app.platform.reveal_path(&p_clean, body.show) {
+        return err_400(format!("无法打开本地文件：{e}"));
+    }
     Json(st.app.ui_state_json()).into_response()
 }
 
