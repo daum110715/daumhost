@@ -171,6 +171,7 @@ pub struct UpdateRuntimeState {
     pub message: String,
     pub available: Option<UpdateCandidate>,
     pub rollback_version: Option<String>,
+    pub pending_version: Option<String>,
 }
 
 pub struct RuntimeState {
@@ -212,6 +213,8 @@ pub struct DaemonApp {
     pub web_dist: Mutex<Option<PathBuf>>,
     pub shell_token: String,
     pub boot_id: String,
+    exe_at: Option<i64>,
+    update_lock: tokio::sync::Mutex<()>,
     pub device_id: DeviceId,
     pub identity: DeviceIdentity,
     pub admin: bool,
@@ -296,6 +299,13 @@ impl DaemonApp {
             web_dist: Mutex::new(None),
             shell_token: uuid::Uuid::new_v4().simple().to_string(),
             boot_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
+            exe_at: std::env::current_exe()
+                .ok()
+                .and_then(|p| fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64),
+            update_lock: tokio::sync::Mutex::new(()),
             device_id,
             identity,
             admin,
@@ -337,6 +347,7 @@ impl DaemonApp {
                     message: String::new(),
                     available: None,
                     rollback_version,
+                    pending_version: None,
                 },
                 clip_last: None,
                 clip_going: None,
@@ -467,7 +478,7 @@ impl DaemonApp {
                 interval.tick().await;
                 let (auto_on, quitting) = {
                     let rt = upd_app.runtime.read().unwrap();
-                    (rt.config.auto_update, rt.quitting)
+                    (rt.config.auto_update && rt.update.pending_version.is_none(), rt.quitting)
                 };
                 if quitting {
                     break;
@@ -477,7 +488,7 @@ impl DaemonApp {
                 }
                 if let Ok(Some(_cand)) = upd_app.check_for_updates().await {
                     if !upd_app.is_busy_now() {
-                        let _ = upd_app.apply_pending_update().await;
+                        let _ = upd_app.apply_pending_update(true).await;
                     }
                 }
             }
@@ -710,8 +721,13 @@ impl DaemonApp {
     }
 
     pub async fn check_for_updates(&self) -> CoreResult<Option<UpdateCandidate>> {
+        let _operation = self.update_lock.try_lock()
+            .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
         let (channel, repo) = {
             let mut rt = self.runtime.write().unwrap();
+            if rt.update.pending_version.is_some() {
+                return Err(CoreError::InvalidInput("已有变更等待重启生效".into()));
+            }
             rt.update.state = "checking".into();
             rt.update.at = Some(now_ms());
             rt.update.message = "正在检查 GitHub Releases 更新...".into();
@@ -780,12 +796,20 @@ impl DaemonApp {
         }
     }
 
-    pub async fn apply_pending_update(&self) -> CoreResult<UpdateApplyOutcome> {
+    pub async fn apply_pending_update(&self, automatic: bool) -> CoreResult<UpdateApplyOutcome> {
+        let _operation = self.update_lock.try_lock()
+            .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
         if self.is_busy_now() {
             return Err(CoreError::InvalidInput("当前有任务或待审批请求，暂不安装更新".into()));
         }
         let candidate = {
             let rt = self.runtime.read().unwrap();
+            if rt.update.pending_version.is_some() {
+                return Err(CoreError::InvalidInput("已有变更等待重启生效".into()));
+            }
+            if automatic && !rt.config.auto_update {
+                return Err(CoreError::InvalidInput("自动更新已关闭".into()));
+            }
             rt.update.available.clone()
         }
         .ok_or_else(|| CoreError::InvalidInput("请先检查更新并确认有可用版本".into()))?;
@@ -883,15 +907,13 @@ impl DaemonApp {
                                 if same_path(&desktop_dst, &desktop_src) {
                                     desktop_updated = true;
                                 } else {
-                                    let bak_dir = self.data_dir.join("update-backup");
-                                    let _ = fs::create_dir_all(&bak_dir);
-                                    if desktop_dst.exists() {
-                                        let _ = fs::copy(&desktop_dst, bak_dir.join("desktop.bak"));
-                                    }
-                                    match daumhost_core::update::replace_file_atomic(
-                                        &desktop_src,
-                                        &desktop_dst,
-                                    ) {
+                                    let bak_dir = self.data_dir.join("update-backup")
+                                        .join(format!("from-{current_ver}"));
+                                    let backup = fs::copy(&desktop_dst, bak_dir.join("desktop-alias.bak"));
+                                    let installed = backup.map_err(CoreError::from).and_then(|_| {
+                                        daumhost_core::update::replace_file_atomic(&desktop_src, &desktop_dst)
+                                    });
+                                    match installed {
                                         Ok(()) => {
                                             desktop_updated = true;
                                             self.note("update", "桌面客户端已原地更新，重启后生效");
@@ -910,9 +932,14 @@ impl DaemonApp {
                     let mut rt = self.runtime.write().unwrap();
                     rt.update.state = if res.rolled_back { "rolled_back" } else { "installed" }.into();
                     rt.update.at = Some(now_ms());
-                    rt.update.message = res.message.clone();
+                    rt.update.message = if res.rolled_back {
+                        res.message.clone()
+                    } else {
+                        format!("已写入版本 {}，重启后生效", res.version)
+                    };
                     rt.update.rollback_version = rb;
                     if !res.rolled_back {
+                        rt.update.pending_version = Some(res.version.clone());
                         rt.update.available = None;
                         rt.tray_again = true;
                         rt.desktop_updated = desktop_updated;
@@ -936,36 +963,69 @@ impl DaemonApp {
     }
 
     pub fn rollback_update(&self) -> CoreResult<String> {
+        let _operation = self.update_lock.try_lock()
+            .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
+        if self.is_busy_now() {
+            return Err(CoreError::InvalidInput("仍有任务或待审批请求，暂不能回滚".into()));
+        }
+        if has_rollback_backup(&self.data_dir).is_none() {
+            return Err(CoreError::NotFound("没有未使用的回滚备份".into()));
+        }
+        // Keep an explicitly rolled-back release from being immediately reinstalled by the scheduler.
+        {
+            let mut rt = self.runtime.write().unwrap();
+            let mut config = rt.config.clone();
+            config.auto_update = false;
+            self.save_config_locked(&config)?;
+            rt.config = config;
+        }
+        self.broadcast_state();
+
         let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root_dir.clone());
-        let from_ver = rollback_last_update(&install_dir, &self.data_dir)?;
         let mut desktop_restored = false;
-        let desktop_bak = self.data_dir.join("update-backup").join("desktop.bak");
-        if desktop_bak.exists() {
-            if let Ok(desktop_env) = std::env::var("DAUMHOST_DESKTOP_EXE") {
-                let trimmed = desktop_env.trim();
-                if !trimmed.is_empty() {
-                    let desktop_dst = PathBuf::from(trimmed);
-                    if daumhost_core::update::replace_file_atomic(&desktop_bak, &desktop_dst).is_ok()
-                    {
-                        desktop_restored = true;
-                    }
+        let from_ver = rollback_last_update(&install_dir, &self.data_dir, |receipt| {
+            let Some(exe) = std::env::var("DAUMHOST_DESKTOP_EXE").ok()
+                .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else { return Ok(()) };
+            let desktop_dst = Path::new(&exe);
+            let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
+            if same_path(desktop_dst, &install_dir.join(desktop_rel)) {
+                desktop_restored = receipt.files.iter().any(|rel| rel == desktop_rel);
+            } else {
+                let backup = Path::new(&receipt.backup_dir).join("desktop-alias.bak");
+                let records_manifest = receipt.files.iter().chain(&receipt.created_files)
+                    .any(|rel| rel == daumhost_core::update::RELEASE_FILE);
+                let backup = if records_manifest {
+                    backup
+                } else {
+                    self.data_dir.join("update-backup").join("desktop.bak")
+                };
+                if backup.is_file() {
+                    daumhost_core::update::replace_file_atomic(&backup, desktop_dst)?;
+                    desktop_restored = true;
                 }
             }
-        }
-        let msg = format!("已手动回滚至版本 {from_ver}");
+            Ok(())
+        })?;
+        let restart_needed = from_ver != env!("CARGO_PKG_VERSION") || desktop_restored;
+        let msg = if restart_needed {
+            format!("已恢复版本 {from_ver} 的文件，请重启以切换运行版本。已暂停自动更新。")
+        } else {
+            format!("已回滚，正在运行版本 {from_ver}。已暂停自动更新。")
+        };
         {
             let mut rt = self.runtime.write().unwrap();
             rt.update.state = "rolled_back".into();
             rt.update.at = Some(now_ms());
             rt.update.message = msg.clone();
-            if desktop_restored {
-                rt.desktop_updated = true;
-                rt.tray_again = true;
-            }
+            rt.update.available = None;
+            rt.update.rollback_version = None;
+            rt.update.pending_version = restart_needed.then(|| from_ver.clone());
+            rt.desktop_updated = desktop_restored || rt.desktop_updated;
+            rt.tray_again = true;
         }
         self.note("update", &msg);
         Ok(from_ver)
@@ -1190,12 +1250,6 @@ impl DaemonApp {
         } else {
             (0, 0)
         };
-        let exe_at = std::env::current_exe()
-            .ok()
-            .and_then(|p| fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64);
         let page_mtime = self
             .web_dist
             .lock()
@@ -1255,7 +1309,7 @@ impl DaemonApp {
             "shelf": rt.shelf,
             "update": rt.update,
             "updateChannel": rt.config.update_channel.as_str(),
-            "version": { "name": env!("CARGO_PKG_VERSION"), "kind": "rust-daemon", "at": exe_at },
+            "version": { "name": env!("CARGO_PKG_VERSION"), "kind": "rust-daemon", "at": self.exe_at },
             "autoUpdate": rt.config.auto_update,
             "clipboard": {
                 "on": rt.config.clipboard,

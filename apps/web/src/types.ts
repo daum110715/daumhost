@@ -50,6 +50,7 @@ export interface UpdateRuntimeState {
   message: string;
   available?: UpdateCandidate | null;
   rollback_version?: string | null;
+  pending_version?: string | null;
 }
 
 export interface WorkspaceEntry {

@@ -1071,7 +1071,7 @@ export function MachineView({
       <div className="page-head">
         <h2>本机</h2>
       </div>
-      <p className="lede">这台电脑上的 daumhost 怎么运行。「以管理员身份运行」在「总览」页的「本机」中设置。</p>
+      <p className="lede">这台电脑上的 daumhost 怎么运行。运行权限在「总览」页的「本机」中查看。</p>
       <div className="rows">
         <div className="row">
           <div className="text">
@@ -1232,7 +1232,14 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
   const channel = state.updateChannel ?? state.config.updateChannel ?? 'stable';
   const u = state.update;
   const going = ['checking', 'downloading', 'installing'].includes(u.state);
-  const canRestart = u.state === 'installed' || u.state === 'restart_required';
+  // Old daemons report only the update state and leave a stale rollback button.
+  const legacyPending = u.state === 'rolled_back'
+    ? (u.rollback_version !== state.version.name && u.rollback_version ? u.rollback_version : null)
+    : null;
+  const pendingVersion = u.pending_version === undefined ? legacyPending : u.pending_version;
+  const canRestart = Boolean(pendingVersion) ||
+    (u.pending_version === undefined && ['installed', 'restart_required'].includes(u.state));
+  const canRollback = Boolean(u.rollback_version && u.state !== 'rolled_back');
   const fromGit = state.version?.kind === 'git';
   const uText =
     ({
@@ -1324,7 +1331,8 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
             <b id="u-state" role="status">{restartRequested ? '已请求重启，等待后台重新连接…' : busy && !going ? '正在请求后台…' : uText}</b>
             <small id="version">
               {`当前版本 ${state.version.name}`}
-              {state.version.at ? `，${fromGit ? '提交于' : '发布于'}${formatDay(state.version.at)}` : ''}
+              {fromGit && state.version.at ? `，提交于${formatDay(state.version.at)}` : ''}
+              {pendingVersion ? `；重启后切换至 ${pendingVersion}` : ''}
               {state.deviceFingerprint ? `，指纹 ${state.deviceFingerprint.slice(0, 12)}` : ''}
             </small>
           </div>
@@ -1333,12 +1341,12 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               type="button"
               id="u-check"
               className={going ? 'pending' : undefined}
-              disabled={busy || going || restartRequested}
+              disabled={busy || going || restartRequested || canRestart}
               onClick={() => void run('/update/check')}
             >
               立即检查
             </button>
-            {u.available && (
+            {u.available && !canRestart && (
               <button
                 type="button"
                 className="primary"
@@ -1358,7 +1366,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
                 重启应用
               </button>
             )}
-            {u.rollback_version && (
+            {canRollback && (
               <button
                 type="button"
                 disabled={busy || going || restartRequested}

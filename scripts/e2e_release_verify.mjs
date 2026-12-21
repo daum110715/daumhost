@@ -87,6 +87,19 @@ const otherRelName = isWin ? 'daumhostd' : 'daumhostd.exe';
 const originalMarker = Buffer.from('OLD-DAUMHOSTD-BACKUP-CHECK');
 fs.writeFileSync(path.join(installDir, targetRelName), originalMarker);
 
+const servedWeb = path.join(installDir, 'web');
+fs.cpSync(webDist, servedWeb, { recursive: true });
+const previousIndex = fs.readFileSync(path.join(servedWeb, 'index.html'), 'utf8');
+const updateCss = 'index-update__theme.css';
+const updateJs = 'index-update.js';
+const cssText = 'body { color: rgb(13, 17, 29); }';
+const webAssets = new Map([
+  ['web__index.html', `<!doctype html><html><head><link rel="stylesheet" href="/assets/${updateCss}"></head><body><script type="module" src="/assets/${updateJs}"></script></body></html>`],
+  [`web__assets__${updateCss}`, cssText],
+  [`web__assets__${updateJs}`, 'export {};'],
+]);
+for (const [name, value] of webAssets) fs.writeFileSync(path.join(assetsDir, name), value);
+
 const curAssetName = isWin ? 'daumhostd-windows-x86_64.exe' : 'daumhostd-linux-x86_64';
 const otherAssetName = isWin ? 'daumhostd-linux-x86_64' : 'daumhostd-windows-x86_64.exe';
 
@@ -188,6 +201,9 @@ const server = http.createServer((req, res) => {
             { name: 'release.json', browser_download_url: `${mockBase}/dl/release.json`, size: relJson.length },
             { name: curAssetName, browser_download_url: `${mockBase}/dl/${curAssetName}`, size: binSize },
             { name: otherAssetName, browser_download_url: `${mockBase}/dl/${otherAssetName}`, size: otherAssetBytes.length },
+            ...Array.from(webAssets, ([name, text]) => ({
+              name, browser_download_url: `${mockBase}/dl/${name}`, size: Buffer.byteLength(text),
+            })),
           ],
         },
       ])
@@ -207,6 +223,12 @@ const server = http.createServer((req, res) => {
   if (req.url === `/dl/${otherAssetName}`) {
     res.writeHead(200, { 'content-type': 'application/octet-stream' });
     res.end(otherAssetBytes);
+    return;
+  }
+  const webAsset = webAssets.get(req.url?.replace(/^\/dl\//, ''));
+  if (webAsset !== undefined) {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    res.end(webAsset);
     return;
   }
   res.writeHead(404);
@@ -254,7 +276,7 @@ function startDaemon(extraEnv = {}) {
   }
   return spawn(
     daemonBin,
-    ['--port', String(workerPort), '--ui-port', String(uiPort), '--data-dir', dataDir, '--web-dist', webDist],
+    ['--port', String(workerPort), '--ui-port', String(uiPort), '--data-dir', dataDir, '--web-dist', servedWeb],
     { env, stdio: ['ignore', 'pipe', 'pipe'] }
   );
 }
@@ -294,6 +316,15 @@ try {
   if (fs.existsSync(path.join(installDir, otherRelName))) {
     throw new Error(`Platform filter failed: ${otherRelName} should NOT have been installed on ${curPlatform}`);
   }
+  const baseUrl = `http://127.0.0.1:${uiPort}`;
+  const installedHtml = await (await fetch(baseUrl)).text();
+  const css = await fetch(`${baseUrl}/assets/${updateCss}`);
+  if (!installedHtml.includes(`href="/assets/${updateCss}"`) ||
+      !css.ok || !css.headers.get('content-type')?.startsWith('text/css') ||
+      (await css.text()) !== cssText || apply1.json?.state?.update?.pending_version !== nextValidVer ||
+      apply1.json?.state?.version?.name === nextValidVer) {
+    throw new Error('The installed Web entry and CSS URL do not agree, or restart is not shown as pending');
+  }
   console.log(`[e2e_release_verify] 1. Verified signed release.json (v${nextValidVer}), platform filter (${curPlatform}), real binary install & --version check.`);
 
   // 2. Verify supervised POST /update/restart exits cleanly with exit code 42 (desktop supervisor contract)
@@ -320,6 +351,16 @@ try {
   });
   if (!rb.ok || !fs.readFileSync(installedBin).equals(originalMarker)) {
     throw new Error(`Rollback failed to restore original file: ${JSON.stringify(rb)}`);
+  }
+  const repeat = await postJson(`http://127.0.0.1:${uiPort}/update/rollback`, undefined, {
+    'x-daumhost': '1', 'x-shell-local': token,
+  });
+  if (repeat.ok || rb.json?.state?.update?.rollback_version != null ||
+      rb.json?.state?.autoUpdate !== false ||
+      fs.existsSync(path.join(installDir, 'release.json')) ||
+      fs.existsSync(path.join(servedWeb, 'assets', updateCss)) ||
+      fs.readFileSync(path.join(servedWeb, 'index.html'), 'utf8') !== previousIndex) {
+    throw new Error('Rollback did not restore the original Web/manifest state or still allows repetition');
   }
   console.log('[e2e_release_verify] 3. Verified manual rollback restores prior version.');
 
