@@ -105,6 +105,30 @@ function cmdPubkey() {
   process.stdout.write(pubPem);
 }
 
+// The prefix describes the directory; Vite's hashed filename is opaque.
+function webTarget(asset) {
+  if (asset === 'web__index.html') return 'web/index.html';
+  const match = /^web__assets__([A-Za-z0-9._-]+)$/.exec(asset);
+  if (!match || match[1] === '.' || match[1] === '..') {
+    throw new Error(`Unsupported web release asset: ${asset}`);
+  }
+  return `web/assets/${match[1]}`;
+}
+
+function verifyWebEntry(files, readAsset) {
+  if (!Object.keys(files).some((key) => key.startsWith('web/'))) return;
+  const entry = files['web/index.html'];
+  if (!entry) throw new Error('Web release is missing web/index.html');
+  const index = readAsset(entry.asset || 'web/index.html');
+  const refs = Array.from(index.matchAll(/\b(?:href|src)=["']\/?(assets\/[^"'?#]+)(?:[?#][^"']*)?["']/g), (m) => m[1]);
+  if (!refs.some((r) => r.endsWith('.css')) || !refs.some((r) => r.endsWith('.js'))) {
+    throw new Error('Web entry must reference a stylesheet and JavaScript bundle');
+  }
+  for (const rel of refs) {
+    if (!files[`web/${rel}`]) throw new Error(`Web entry references a missing install path: web/${rel}`);
+  }
+}
+
 function cmdBuild(args) {
   const version = String(args.version || '').trim().replace(/^v/, '');
   const channel = String(args.channel || 'stable').trim().toLowerCase();
@@ -142,7 +166,7 @@ function cmdBuild(args) {
     if (!entry.startsWith('web__')) continue;
     const fullPath = path.join(assetsDir, entry);
     if (!fs.statSync(fullPath).isFile()) continue;
-    const target = entry.replace(/__/g, '/');
+    const target = webTarget(entry);
     const { size, sha256 } = sha256File(fullPath);
     files[target] = {
       sha256,
@@ -151,6 +175,8 @@ function cmdBuild(args) {
       executable: false,
     };
   }
+
+  verifyWebEntry(files, (entry) => fs.readFileSync(path.join(assetsDir, entry), 'utf8'));
 
   const matchedCount = Object.keys(files).length;
   if (matchedCount === 0) {
@@ -253,6 +279,7 @@ function cmdVerify(args) {
         throw new Error(`SHA-256 mismatch for ${assetName}: expected ${entry.sha256}, got ${sha256}`);
       }
     }
+    verifyWebEntry(manifest.files || {}, (entry) => fs.readFileSync(path.join(assetsDir, entry), 'utf8'));
   }
 
   console.log(

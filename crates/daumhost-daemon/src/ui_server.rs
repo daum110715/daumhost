@@ -975,7 +975,7 @@ async fn post_update_apply(State(st): State<UiState>, headers: HeaderMap) -> Res
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    match st.app.apply_pending_update().await {
+    match st.app.apply_pending_update(false).await {
         Ok(outcome) => Json(serde_json::json!({
             "ok": !outcome.rolled_back,
             "outcome": outcome,

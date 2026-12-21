@@ -285,17 +285,12 @@ jobs:
               const path = require("path");
               const src = "apps/web/dist";
               const dst = "release-staging";
-              const walk = (dir) => {
-                for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-                  const full = path.join(dir, ent.name);
-                  if (ent.isDirectory()) walk(full);
-                  else {
-                    const rel = path.relative(src, full).split(path.sep).join("__");
-                    fs.copyFileSync(full, path.join(dst, "web__" + rel));
-                  }
-                }
-              };
-              walk(src);
+              fs.copyFileSync(path.join(src, "index.html"), path.join(dst, "web__index.html"));
+              const assets = path.join(src, "assets");
+              for (const ent of fs.readdirSync(assets, { withFileTypes: true })) {
+                if (!ent.isFile()) throw new Error(`Unexpected nested Web bundle asset: ${ent.name}`);
+                fs.copyFileSync(path.join(assets, ent.name), path.join(dst, "web__assets__" + ent.name));
+              }
             '
           fi
 

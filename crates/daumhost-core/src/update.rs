@@ -169,6 +169,8 @@ pub struct UpdateRollbackRecord {
     pub backup_dir: String,
     pub files: Vec<String>,
     pub created_files: Vec<String>,
+    #[serde(default)]
+    pub rolled_back: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,15 +600,25 @@ where
         }
     }
 
+    let release_dst = install_dir.join(RELEASE_FILE);
+    if release_dst.exists() {
+        fs::copy(&release_dst, backup_dir.join(RELEASE_FILE))?;
+        backed_up.push(RELEASE_FILE.to_string());
+    } else {
+        created_files.push(RELEASE_FILE.to_string());
+    }
+    let staged_release = staging_dir.join(RELEASE_FILE);
+    fs::write(&staged_release, &manifest_text)?;
+
     let record = UpdateRollbackRecord {
         from_version: current_version.to_string(),
         to_version: manifest.version.clone(),
         backup_dir: backup_dir.to_string_lossy().to_string(),
         files: backed_up.clone(),
-        created_files: created_files.clone(),
+        created_files,
+        rolled_back: false,
     };
-    let record_path = data_dir.join("rollback.json");
-    fs::write(&record_path, serde_json::to_string_pretty(&record)?)?;
+    store_rollback_record(data_dir, &record)?;
 
     // 4. Apply staged files atomically; remove obsolete files; roll back automatically on error
     let apply_result: CoreResult<()> = (|| {
@@ -623,11 +635,11 @@ where
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
             }
         }
+        self_check(install_dir, &manifest)?;
+        replace_file_atomic(&staged_release, &release_dst)?;
         for rel_path in &obsolete_files {
             let _ = fs::remove_file(install_dir.join(rel_path));
         }
-        self_check(install_dir, &manifest)?;
-        let _ = fs::write(install_dir.join(RELEASE_FILE), &manifest_text);
         Ok(())
     })();
 
@@ -641,7 +653,7 @@ where
             message: format!("已更新至版本 {}", manifest.version),
         }),
         Err(err) => {
-            restore_backup(install_dir, &record)?;
+            finish_rollback(install_dir, data_dir, record, |_| Ok(()))?;
             Ok(UpdateApplyOutcome {
                 version: current_version.to_string(),
                 rolled_back: true,
@@ -652,38 +664,74 @@ where
     }
 }
 
-pub fn rollback_last_update(install_dir: &Path, data_dir: &Path) -> CoreResult<String> {
-    let record_path = data_dir.join("rollback.json");
-    let raw = fs::read_to_string(&record_path)
+pub fn rollback_last_update(
+    install_dir: &Path,
+    data_dir: &Path,
+    restore_desktop: impl FnOnce(&UpdateRollbackRecord) -> CoreResult<()>,
+) -> CoreResult<String> {
+    let record = read_rollback_record(data_dir)?;
+    if record.rolled_back {
+        return Err(CoreError::NotFound("该备份已回滚，不能重复执行".into()));
+    }
+    let from_version = record.from_version.clone();
+    finish_rollback(install_dir, data_dir, record, restore_desktop)?;
+    Ok(from_version)
+}
+
+fn read_rollback_record(data_dir: &Path) -> CoreResult<UpdateRollbackRecord> {
+    let raw = fs::read_to_string(data_dir.join("rollback.json"))
         .map_err(|_| CoreError::NotFound("没有可用的回滚备份".into()))?;
-    let record: UpdateRollbackRecord = serde_json::from_str(&raw)?;
-    restore_backup(install_dir, &record)?;
-    Ok(record.from_version)
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn store_rollback_record(data_dir: &Path, record: &UpdateRollbackRecord) -> CoreResult<()> {
+    let stage = data_dir.join("rollback.stage");
+    fs::write(&stage, serde_json::to_string_pretty(record)?)?;
+    let result = replace_file_atomic(&stage, &data_dir.join("rollback.json"));
+    let _ = fs::remove_file(stage);
+    result
 }
 
 pub fn has_rollback_backup(data_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(data_dir.join("rollback.json")).ok()?;
-    let record: UpdateRollbackRecord = serde_json::from_str(&raw).ok()?;
-    if Path::new(&record.backup_dir).exists() {
-        Some(record.from_version)
-    } else {
-        None
-    }
+    let record = read_rollback_record(data_dir).ok()?;
+    (!record.rolled_back && Path::new(&record.backup_dir).is_dir()).then_some(record.from_version)
+}
+
+fn finish_rollback(
+    install_dir: &Path,
+    data_dir: &Path,
+    mut record: UpdateRollbackRecord,
+    restore_desktop: impl FnOnce(&UpdateRollbackRecord) -> CoreResult<()>,
+) -> CoreResult<()> {
+    restore_backup(install_dir, &record)?;
+    restore_desktop(&record)?;
+    record.rolled_back = true;
+    store_rollback_record(data_dir, &record)
 }
 
 fn restore_backup(install_dir: &Path, record: &UpdateRollbackRecord) -> CoreResult<()> {
     let backup_dir = PathBuf::from(&record.backup_dir);
-    for rel in &record.created_files {
-        let _ = fs::remove_file(install_dir.join(rel));
-    }
+    // Check the entire backup before touching the live copy; an incomplete restore is not success.
     for rel in &record.files {
-        let bak = backup_dir.join(rel);
+        if !backup_dir.join(rel).is_file() {
+            return Err(CoreError::NotFound(format!("回滚备份缺少 {rel}")));
+        }
+    }
+    // Restore the old bundles before publishing their index. Keep the new assets until then.
+    for rel in record.files.iter().filter(|p| p.as_str() != "web/index.html")
+        .chain(record.files.iter().filter(|p| p.as_str() == "web/index.html"))
+    {
         let dst = install_dir.join(rel);
-        if bak.exists() {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        replace_file_atomic(&backup_dir.join(rel), &dst)?;
+    }
+    for rel in &record.created_files {
+        if let Err(err) = fs::remove_file(install_dir.join(rel)) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.into());
             }
-            replace_file_atomic(&bak, &dst)?;
         }
     }
     Ok(())
@@ -1034,8 +1082,17 @@ mod tests {
             new_payload
         );
 
-        let reverted = rollback_last_update(&install_dir, &data_dir).unwrap();
+        let desktop_failure = rollback_last_update(&install_dir, &data_dir, |receipt| {
+            assert_eq!(receipt.from_version, "0.9.0");
+            Err(CoreError::Internal("desktop file restore failed".into()))
+        });
+        assert!(desktop_failure.is_err());
+        assert_eq!(has_rollback_backup(&data_dir).as_deref(), Some("0.9.0"));
+        let reverted = rollback_last_update(&install_dir, &data_dir, |_| Ok(())).unwrap();
         assert_eq!(reverted, "0.9.0");
+        assert!(!install_dir.join(RELEASE_FILE).exists());
+        assert!(has_rollback_backup(&data_dir).is_none());
+        assert!(rollback_last_update(&install_dir, &data_dir, |_| Ok(())).is_err());
         assert_eq!(
             fs::read(install_dir.join("daumhostd.bin")).unwrap(),
             b"old-v0.9.0"

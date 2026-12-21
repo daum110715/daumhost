@@ -37,7 +37,6 @@ const bytes = (n: number) =>
 export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept }: HomeViewProps) {
   const [openJobs, setOpenJobs] = useState<Set<number>>(() => new Set());
   const [elevateNote, setElevateNote] = useState('');
-  const [flyingElevate, setFlyingElevate] = useState<boolean | null>(null);
   const jobsSeenRef = useRef<Set<number> | null>(null);
   const clipShownRef = useRef<string>('');
   const clipFillRef = useRef<HTMLElement>(null);
@@ -365,42 +364,17 @@ export function HomeView({ state, gone, nowMs, onRefresh, onNavigate, onOpenKept
         <div className="panel">
           {state.platform === 'win32' && (
             <div className="machine-row" id="admin">
-              <label>
-                <span className="text">
-                  以管理员身份运行
-                  <small
-                    id="elevate-hint"
-                    style={{ display: 'block', fontSize: '12.5px', color: 'var(--ink-3)' }}
-                  >
-                    {elevateNote ||
-                      (state.elevate.admin
-                        ? '正以管理员身份运行，预设任务和 Shell 命令都具有管理员权限。'
-                        : state.elevate.on
-                          ? '下次启动时会请求「用户账户控制」以管理员身份运行。'
-                          : '已关闭启动时自动提权。')}
-                  </small>
-                </span>
-                <input
-                  type="checkbox"
-                  id="elevate"
-                  role="switch"
-                  checked={flyingElevate ?? state.elevate.on}
-                  disabled={gone || flyingElevate !== null}
-                  onChange={async (e) => {
-                    const on = e.target.checked;
-                    setElevateNote('');
-                    setFlyingElevate(on);
-                    try {
-                      const next = await postAction<DaemonUiState>('/elevate', { on }, true);
-                      onRefresh(next);
-                    } catch (err) {
-                      setElevateNote(err instanceof Error ? err.message : '操作失败');
-                    } finally {
-                      setFlyingElevate(null);
-                    }
-                  }}
-                />
-              </label>
+              <div className="text">
+                <b>运行权限：{state.elevate.admin ? '管理员' : '普通用户'}</b>
+                <p className="hint" id="elevate-runtime">
+                  {state.elevate.admin
+                    ? '这个进程的权限不能用开关更改。要切回普通权限，等任务结束后从系统托盘选「退出」，再从开始菜单正常打开 daumhost，不要选「以管理员身份运行」。'
+                    : '当前进程以普通权限运行。'}
+                </p>
+                <p className="hint" id="elevate-hint" aria-live="polite" hidden={!elevateNote}>
+                  {elevateNote}
+                </p>
+              </div>
               {!state.elevate.admin && framed && (
                 <button
                   type="button"
