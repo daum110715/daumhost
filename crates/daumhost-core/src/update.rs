@@ -175,6 +175,10 @@ pub struct UpdateRollbackRecord {
     /// Set before any replacement and cleared only after a complete install or restore.
     #[serde(default)]
     pub recovery_required: bool,
+    /// Canonical installation directory whose files this receipt owns.
+    /// Missing in historical receipts, which cannot safely identify an installation.
+    #[serde(default)]
+    pub install_root: Option<PathBuf>,
     /// The separately located desktop executable backed up in backup_dir. Bind the
     /// receipt to that installation so another desktop cannot consume its backup.
     #[serde(default)]
@@ -471,6 +475,10 @@ where
     if has_recovery_required(data_dir) {
         return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚".into()));
     }
+    // Resolve the actual installation once. A junction/symlink or another installation
+    // sharing the data directory must not redirect a later rollback.
+    let install_root = canonical_install_root(install_dir)?;
+    let install_dir = install_root.as_path();
     // 1. Download and verify Ed25519-signed release manifest
     let manifest_resp = client
         .get(&candidate.manifest_url)
@@ -510,13 +518,11 @@ where
     // A launched desktop is part of the same transaction, not an optional best-effort copy.
     // Require its signed platform asset before touching installed files.
     let desktop_alias = if let Some(exe) = desktop_exe {
-        if !exe.is_absolute() {
-            return Err(CoreError::InvalidInput("桌面客户端路径不是绝对路径，未安装更新".into()));
-        }
+        let exe = canonical_desktop_target(exe)?;
         if !target_files.iter().any(|(rel, _)| rel.as_str() == desktop_rel) {
             return Err(CoreError::NotFound("发布缺少当前平台的桌面客户端，未安装更新".into()));
         }
-        (!same_path(exe, &desktop_install)).then_some(exe)
+        (!same_path(&exe, &desktop_install)).then_some(exe)
     } else {
         None
     };
@@ -632,7 +638,7 @@ where
         }
     }
 
-    if let Some(alias) = desktop_alias {
+    if let Some(alias) = desktop_alias.as_deref() {
         // Back up the real desktop binary before modifying either installation.
         fs::copy(alias, backup_dir.join("desktop-alias.bak"))?;
     }
@@ -655,7 +661,8 @@ where
         created_files,
         rolled_back: false,
         recovery_required: true,
-        desktop_alias_path: desktop_alias.map(Path::to_path_buf),
+        install_root: Some(install_root.clone()),
+        desktop_alias_path: desktop_alias.clone(),
     };
     store_rollback_record(data_dir, &record)?;
 
@@ -679,7 +686,7 @@ where
         for rel_path in &obsolete_files {
             let _ = fs::remove_file(install_dir.join(rel_path));
         }
-        if let Some(alias) = desktop_alias {
+        if let Some(alias) = desktop_alias.as_deref() {
             replace_file_atomic(&desktop_install, alias)
                 .map_err(|err| CoreError::Internal(format!("桌面客户端原地更新失败：{err}")))?;
         }
@@ -700,7 +707,7 @@ where
         }),
         Err(err) => {
             if let Err(restore_err) = finish_rollback(install_dir, data_dir, record, |receipt| {
-                if let Some(alias) = desktop_alias {
+                if let Some(alias) = desktop_alias.as_deref() {
                     restore_desktop_alias(Path::new(&receipt.backup_dir), alias)?;
                 }
                 Ok(())
@@ -718,17 +725,73 @@ where
     }
 }
 
-pub fn rollback_last_update(
+fn canonical_install_root(path: &Path) -> CoreResult<PathBuf> {
+    let root = fs::canonicalize(path)?;
+    if !root.is_dir() {
+        return Err(CoreError::InvalidInput("后台安装目录不可用".into()));
+    }
+    Ok(root)
+}
+
+fn canonical_desktop_target(path: &Path) -> CoreResult<PathBuf> {
+    if !path.is_absolute() {
+        return Err(CoreError::InvalidInput("桌面客户端路径不是绝对路径".into()));
+    }
+    let parent = path.parent().ok_or_else(|| CoreError::InvalidInput("桌面客户端路径无效".into()))?;
+    let name = path.file_name().ok_or_else(|| CoreError::InvalidInput("桌面客户端路径无效".into()))?;
+    // Canonicalize the parent, not the executable: the file itself can be absent
+    // after an interrupted replacement and still needs to be restored.
+    Ok(canonical_install_root(parent)?.join(name))
+}
+
+fn checked_rollback_record(
     install_dir: &Path,
     data_dir: &Path,
-    restore_desktop: impl FnOnce(&UpdateRollbackRecord) -> CoreResult<()>,
-) -> CoreResult<String> {
+    desktop_exe: Option<&Path>,
+) -> CoreResult<UpdateRollbackRecord> {
     let record = read_rollback_record(data_dir)?;
     if record.rolled_back {
         return Err(CoreError::NotFound("该备份已回滚，不能重复执行".into()));
     }
+    let recorded_root = record.install_root.as_deref().ok_or_else(|| {
+        CoreError::InvalidInput("历史回滚备份没有记录原后台安装目录，无法安全确认归属；已保留备份，请先确认并修复原安装".into())
+    })?;
+    if !recorded_root.is_absolute()
+        || !same_path(recorded_root, &canonical_install_root(install_dir)?)
+    {
+        return Err(CoreError::InvalidInput("回滚备份属于另一处后台安装，请从原安装发起回滚".into()));
+    }
+    if let Some(recorded_alias) = record.desktop_alias_path.as_deref() {
+        let exe = desktop_exe.ok_or_else(|| {
+            CoreError::InvalidInput("未找到桌面客户端路径，请从原桌面应用发起回滚".into())
+        })?;
+        if !same_path(recorded_alias, &canonical_desktop_target(exe)?) {
+            return Err(CoreError::InvalidInput("回滚备份属于另一处桌面安装，请从原桌面应用发起回滚".into()));
+        }
+    }
+    Ok(record)
+}
+
+/// Read-only preflight for callers which change persistent settings before executing rollback.
+pub fn validate_rollback_target(
+    install_dir: &Path,
+    data_dir: &Path,
+    desktop_exe: Option<&Path>,
+) -> CoreResult<()> {
+    checked_rollback_record(install_dir, data_dir, desktop_exe).map(|_| ())
+}
+
+pub fn rollback_last_update(
+    install_dir: &Path,
+    data_dir: &Path,
+    desktop_exe: Option<&Path>,
+    restore_desktop: impl FnOnce(&UpdateRollbackRecord) -> CoreResult<()>,
+) -> CoreResult<String> {
+    // Check both identities before publishing a recovery marker or touching a single file.
+    let record = checked_rollback_record(install_dir, data_dir, desktop_exe)?;
+    let root = record.install_root.clone().expect("validated install root");
     let from_version = record.from_version.clone();
-    finish_rollback(install_dir, data_dir, record, restore_desktop)
+    finish_rollback(&root, data_dir, record, restore_desktop)
         .map_err(|err| CoreError::RecoveryRequired(err.to_string()))?;
     Ok(from_version)
 }
@@ -1245,10 +1308,52 @@ mod tests {
 
         assert_eq!(fs::read(&alias).unwrap(), new_payload);
         assert!(!has_recovery_required(&data_dir));
+
+        // Both directories may share the daemon data directory. Reject either
+        // mismatched identity before touching files or publishing a recovery marker.
+        let receipt_path = data_dir.join("rollback.json");
+        let receipt_snapshot = fs::read(&receipt_path).unwrap();
+        let other_install = tmp.path().join("other-install");
+        fs::create_dir(&other_install).unwrap();
+        let other_alias = other_install.join("other-desktop");
+        fs::write(&other_alias, b"other-alias").unwrap();
+        fs::write(other_install.join("daumhostd.bin"), b"other-backend").unwrap();
+        fs::write(other_install.join(desktop_rel), b"other-desktop").unwrap();
+        fs::write(other_install.join(RELEASE_FILE), b"other-manifest").unwrap();
+        for (root, desktop) in [
+            (other_install.as_path(), Some(alias.as_path())),
+            (install_dir.as_path(), Some(other_alias.as_path())),
+            (install_dir.as_path(), None),
+        ] {
+            assert!(validate_rollback_target(root, &data_dir, desktop).is_err());
+            assert!(rollback_last_update(root, &data_dir, desktop, |_| {
+                panic!("restore callback must not run for a different installation")
+            }).is_err());
+            assert_eq!(fs::read(&receipt_path).unwrap(), receipt_snapshot);
+            assert_eq!(fs::read(install_dir.join("daumhostd.bin")).unwrap(), new_payload);
+            assert_eq!(fs::read(&alias).unwrap(), new_payload);
+            assert_eq!(fs::read(&other_alias).unwrap(), b"other-alias");
+            assert_eq!(fs::read(other_install.join("daumhostd.bin")).unwrap(), b"other-backend");
+            assert_eq!(fs::read(other_install.join(desktop_rel)).unwrap(), b"other-desktop");
+            assert_eq!(fs::read(other_install.join(RELEASE_FILE)).unwrap(), b"other-manifest");
+        }
+        // A historical unbound receipt is retained but never applied on a guessed root.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&receipt_snapshot).unwrap();
+        legacy.as_object_mut().unwrap().remove("install_root");
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&receipt_path, &legacy_bytes).unwrap();
+        assert!(rollback_last_update(&install_dir, &data_dir, Some(&alias), |_| {
+            panic!("legacy unbound receipt must not restore any file")
+        }).unwrap_err().to_string().contains("历史回滚备份"));
+        assert_eq!(fs::read(&receipt_path).unwrap(), legacy_bytes);
+        assert_eq!(fs::read(install_dir.join("daumhostd.bin")).unwrap(), new_payload);
+        assert_eq!(fs::read(&alias).unwrap(), new_payload);
+        fs::write(&receipt_path, &receipt_snapshot).unwrap();
+
         fs::create_dir(&blocked).unwrap();
-        let desktop_failure = rollback_last_update(&install_dir, &data_dir, |receipt| {
+        let desktop_failure = rollback_last_update(&install_dir, &data_dir, Some(&alias), |receipt| {
             assert_eq!(receipt.from_version, "0.9.0");
-            assert_eq!(receipt.desktop_alias_path.as_deref(), Some(alias.as_path()));
+            assert_eq!(receipt.desktop_alias_path, Some(canonical_desktop_target(&alias).unwrap()));
             restore_desktop_alias(Path::new(&receipt.backup_dir), &alias)
         });
         assert!(desktop_failure.is_err());
@@ -1260,7 +1365,7 @@ mod tests {
         ).await;
         assert!(blocked_update.is_err());
         fs::remove_dir(&blocked).unwrap();
-        let reverted = rollback_last_update(&install_dir, &data_dir, |receipt| {
+        let reverted = rollback_last_update(&install_dir, &data_dir, Some(&alias), |receipt| {
             restore_desktop_alias(Path::new(&receipt.backup_dir), &alias)
         }).unwrap();
         assert_eq!(fs::read(&alias).unwrap(), b"old-desktop");
@@ -1268,7 +1373,7 @@ mod tests {
         assert_eq!(reverted, "0.9.0");
         assert!(!install_dir.join(RELEASE_FILE).exists());
         assert!(has_rollback_backup(&data_dir).is_none());
-        assert!(rollback_last_update(&install_dir, &data_dir, |_| Ok(())).is_err());
+        assert!(rollback_last_update(&install_dir, &data_dir, Some(&alias), |_| Ok(())).is_err());
         assert_eq!(
             fs::read(install_dir.join("daumhostd.bin")).unwrap(),
             b"old-v0.9.0"

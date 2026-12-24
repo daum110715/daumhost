@@ -247,63 +247,114 @@ try {
   await aliasStopped;
   signedFixture = null;
 
-  // Restart only this test daemon with a persisted interrupted-install receipt. The
-  // local recovery fixture must block normal update/restart, but allow a manual restore.
+  // Restart only fixture daemons sharing data but pointing to different installations.
+  // The persisted receipt must reject the wrong backend or desktop before any writes.
   const backupDir = path.join(tmp, 'backup-recovery-fixture');
-  fs.mkdirSync(backupDir);
+  const originalDesktopDir = path.join(tmp, 'recovery-desktop');
+  const wrongInstall = path.join(tmp, 'wrong-install');
+  for (const dir of [backupDir, originalDesktopDir, wrongInstall]) fs.mkdirSync(dir);
+  const originalDesktop = path.join(originalDesktopDir, desktopRel);
+  const wrongDesktop = path.join(wrongInstall, desktopRel);
   fs.writeFileSync(path.join(backupDir, 'recovery-fixture.txt'), 'old-file');
+  fs.writeFileSync(path.join(backupDir, 'desktop-alias.bak'), 'old-desktop-file');
   fs.writeFileSync(path.join(tmp, 'recovery-fixture.txt'), 'new-file');
-  fs.writeFileSync(path.join(dataDir, 'rollback.json'), JSON.stringify({
+  fs.writeFileSync(path.join(tmp, 'recovery-created.txt'), 'newly-created-file');
+  fs.writeFileSync(originalDesktop, 'new-desktop-file');
+  fs.writeFileSync(path.join(wrongInstall, 'recovery-fixture.txt'), 'different-backend');
+  fs.writeFileSync(path.join(wrongInstall, 'recovery-created.txt'), 'different-created');
+  fs.writeFileSync(wrongDesktop, 'different-desktop');
+  const receiptPath = path.join(dataDir, 'rollback.json');
+  const canonical = (p) => path.toNamespacedPath(fs.realpathSync.native(p));
+  fs.writeFileSync(receiptPath, JSON.stringify({
     from_version: runningVersion,
     to_version: stable,
     backup_dir: backupDir,
     files: ['recovery-fixture.txt'],
-    created_files: [],
+    created_files: ['recovery-created.txt'],
     rolled_back: false,
     recovery_required: true,
-    desktop_alias_path: null,
+    install_root: canonical(tmp),
+    desktop_alias_path: canonical(originalDesktop),
   }));
-  daemon = spawn(daemonBin, [
-    '--port', String(workerPort), '--ui-port', String(uiPort),
-    '--data-dir', dataDir, '--web-dist', path.resolve('apps/web/dist'),
-  ], {
-    cwd: tmp,
-    env: {
-      ...process.env,
-      NO_PROXY: '127.0.0.1,localhost',
-      no_proxy: '127.0.0.1,localhost',
-      DAUMHOST_UPDATE_API_BASE: apiBase,
-      DAUMHOST_UPDATE_INSTALL_DIR: tmp,
-      DAUMHOST_DESKTOP_EXE: '',
-      DAUMHOST_SUPERVISED: '0',
-    },
-    stdio: ['ignore', 'ignore', 'inherit'],
-  });
-  const recoveryDeadline = Date.now() + 15000;
-  while (true) {
-    try { next = await state(); break; } catch (e) {
-      if (daemon.exitCode !== null || Date.now() >= recoveryDeadline) throw e;
-      await sleep(100);
+  const configPath = path.join(dataDir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    ...JSON.parse(fs.readFileSync(configPath, 'utf8')), autoUpdate: true,
+  }));
+  const receiptBytes = fs.readFileSync(receiptPath);
+
+  const startRecovery = async (installDir, desktopExe) => {
+    daemon = spawn(daemonBin, [
+      '--port', String(workerPort), '--ui-port', String(uiPort),
+      '--data-dir', dataDir, '--web-dist', path.resolve('apps/web/dist'),
+    ], {
+      cwd: tmp,
+      env: {
+        ...process.env,
+        NO_PROXY: '127.0.0.1,localhost',
+        no_proxy: '127.0.0.1,localhost',
+        DAUMHOST_UPDATE_API_BASE: apiBase,
+        DAUMHOST_UPDATE_INSTALL_DIR: installDir,
+        DAUMHOST_DESKTOP_EXE: desktopExe,
+        DAUMHOST_SUPERVISED: '0',
+      },
+      stdio: ['ignore', 'ignore', 'inherit'],
+    });
+    const recoveryDeadline = Date.now() + 15000;
+    let recovered;
+    while (true) {
+      try { recovered = await state(); break; } catch (e) {
+        if (daemon.exitCode !== null || Date.now() >= recoveryDeadline) throw e;
+        await sleep(100);
+      }
     }
+    // This token is for the isolated fixture daemon only.
+    const index = await (await fetch(base + '/')).text();
+    const localToken = index.match(/__DAUMHOST_LOCAL_TOKEN__=(".*?")/);
+    assert.ok(localToken);
+    const authorized = async (route) => {
+      const res = await fetch(base + route, {
+        method: 'POST',
+        headers: { 'x-daumhost': '1', 'x-shell-local': JSON.parse(localToken[1]) },
+        signal: AbortSignal.timeout(5000),
+      });
+      return { status: res.status, json: await res.json() };
+    };
+    return { recovered, authorized };
+  };
+  for (const [wrongRoot, wrongAlias, reason] of [
+    [wrongInstall, originalDesktop, '另一处后台安装'],
+    [tmp, wrongDesktop, '另一处桌面安装'],
+  ]) {
+    const misplaced = await startRecovery(wrongRoot, wrongAlias);
+    assert.equal(misplaced.recovered.update.state, 'recovery_required');
+    assert.equal(misplaced.recovered.autoUpdate, true);
+    const configBytes = fs.readFileSync(configPath);
+    const denied = await misplaced.authorized('/update/rollback');
+    assert.equal(denied.status, 400);
+    assert.match(denied.json.error, new RegExp(reason));
+    assert.deepEqual(fs.readFileSync(configPath), configBytes);
+    assert.deepEqual(fs.readFileSync(receiptPath), receiptBytes);
+    assert.equal(fs.readFileSync(path.join(wrongInstall, 'recovery-fixture.txt'), 'utf8'), 'different-backend');
+    assert.equal(fs.readFileSync(path.join(wrongInstall, 'recovery-created.txt'), 'utf8'), 'different-created');
+    assert.equal(fs.readFileSync(wrongDesktop, 'utf8'), 'different-desktop');
+    assert.equal(fs.readFileSync(path.join(tmp, 'recovery-fixture.txt'), 'utf8'), 'new-file');
+    assert.equal(fs.readFileSync(path.join(tmp, 'recovery-created.txt'), 'utf8'), 'newly-created-file');
+    assert.equal(fs.readFileSync(originalDesktop, 'utf8'), 'new-desktop-file');
+    const misplacedExit = once(daemon, 'exit');
+    daemon.kill();
+    await misplacedExit;
   }
+  console.log('PASS: wrong backend and desktop installations preserve both sets of files, receipt and auto-update configuration');
+
+  const correct = await startRecovery(tmp, originalDesktop);
+  next = correct.recovered;
+  const authorized = correct.authorized;
   assert.equal(next.update.state, 'recovery_required');
   assert.equal(next.update.pending_version, null);
   assert.equal(next.update.available, null);
   assert.equal(next.update.rollback_version, runningVersion);
   assert.equal((await post('/update/check')).status, 400);
   assert.equal((await post('/update/channel', { channel: 'stable' })).status, 400);
-  // The token belongs to the isolated fixture daemon, not a user's application.
-  const index = await (await fetch(base + '/')).text();
-  const localToken = index.match(/__DAUMHOST_LOCAL_TOKEN__=(".*?")/);
-  assert.ok(localToken);
-  const authorized = async (route) => {
-    const res = await fetch(base + route, {
-      method: 'POST',
-      headers: { 'x-daumhost': '1', 'x-shell-local': JSON.parse(localToken[1]) },
-      signal: AbortSignal.timeout(5000),
-    });
-    return { status: res.status, json: await res.json() };
-  };
   const refusedRestart = await authorized('/update/restart');
   assert.equal(refusedRestart.status, 400);
   const refusedApply = await authorized('/update/apply');
@@ -316,9 +367,15 @@ try {
   assert.equal(restored.status, 200);
   assert.equal(restored.json.ok, true);
   assert.equal(restored.json.state.update.state, 'rolled_back');
-  assert.equal(restored.json.state.update.pending_version, null);
+  assert.equal(restored.json.state.update.pending_version, runningVersion);
   assert.equal(restored.json.state.update.rollback_version, null);
+  assert.equal(restored.json.state.autoUpdate, false);
   assert.equal(fs.readFileSync(path.join(tmp, 'recovery-fixture.txt'), 'utf8'), 'old-file');
+  assert.equal(fs.existsSync(path.join(tmp, 'recovery-created.txt')), false);
+  assert.equal(fs.readFileSync(originalDesktop, 'utf8'), 'old-desktop-file');
+  assert.equal(fs.readFileSync(path.join(wrongInstall, 'recovery-fixture.txt'), 'utf8'), 'different-backend');
+  assert.equal(fs.readFileSync(path.join(wrongInstall, 'recovery-created.txt'), 'utf8'), 'different-created');
+  assert.equal(fs.readFileSync(wrongDesktop, 'utf8'), 'different-desktop');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'rollback.json'), 'utf8')).recovery_required, false);
   assert.equal(assetRequests, priorAssetRequests);
   console.log('PASS: persisted recovery blocks check, channel, apply and restart; rollback restores old fixture');

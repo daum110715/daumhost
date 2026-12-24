@@ -7,7 +7,7 @@ use daumhost_core::approval::{
 };
 use daumhost_core::config::{AppConfig, ManageMode, WorkspaceEntry};
 use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
-use daumhost_core::update::{apply_github_update, check_github_releases, has_recovery_required, has_rollback_backup, restore_desktop_alias, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
+use daumhost_core::update::{apply_github_update, check_github_releases, has_recovery_required, has_rollback_backup, restore_desktop_alias, rollback_last_update, validate_rollback_target, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
 use daumhost_core::error::{CoreError, CoreResult};
 use daumhost_core::protocol::{
     BrowseReply, BrowseRequest, ClipSetReply, ClipSetRequest, HelloResponse, JobReply, JobRequest,
@@ -1035,6 +1035,16 @@ impl DaemonApp {
         if has_rollback_backup(&self.data_dir).is_none() {
             return Err(CoreError::NotFound("没有未使用的回滚备份".into()));
         }
+        let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root_dir.clone());
+        let desktop_exe = std::env::var("DAUMHOST_DESKTOP_EXE").ok()
+            .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(PathBuf::from);
+        // Do not even save configuration until the receipt belongs to this installation.
+        validate_rollback_target(&install_dir, &self.data_dir, desktop_exe.as_deref())?;
+
         // Keep an explicitly rolled-back release from being immediately reinstalled by the scheduler.
         {
             let mut rt = self.runtime.write().unwrap();
@@ -1045,46 +1055,20 @@ impl DaemonApp {
         }
         self.broadcast_state();
 
-        let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.root_dir.clone());
         let mut desktop_restored = false;
-        let result = rollback_last_update(&install_dir, &self.data_dir, |receipt| {
-            let desktop_exe = std::env::var("DAUMHOST_DESKTOP_EXE").ok()
-                .map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-            // New records explicitly track the external desktop backup. Never silently consume
-            // such a receipt when the daemon was started without its desktop destination.
+        let result = rollback_last_update(&install_dir, &self.data_dir, desktop_exe.as_deref(), |receipt| {
+            // The core preflight has already checked both identities before restoring any files.
             if let Some(original_alias) = receipt.desktop_alias_path.as_deref() {
-                let exe = desktop_exe.as_deref().ok_or_else(|| {
-                    CoreError::InvalidInput("未找到桌面客户端路径，请从原桌面应用发起回滚".into())
-                })?;
-                if !same_path(original_alias, Path::new(exe)) {
-                    return Err(CoreError::InvalidInput("回滚备份属于另一处桌面安装，请从原桌面应用发起回滚".into()));
-                }
-                restore_desktop_alias(Path::new(&receipt.backup_dir), Path::new(exe))?;
+                restore_desktop_alias(Path::new(&receipt.backup_dir), original_alias)?;
                 desktop_restored = true;
-                return Ok(());
-            }
-            let Some(exe) = desktop_exe else { return Ok(()) };
-            let desktop_dst = Path::new(&exe);
-            let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
-            if same_path(desktop_dst, &install_dir.join(desktop_rel)) {
-                desktop_restored = receipt.files.iter().any(|rel| rel == desktop_rel);
-            } else {
-                let backup = Path::new(&receipt.backup_dir).join("desktop-alias.bak");
-                let records_manifest = receipt.files.iter().chain(&receipt.created_files)
-                    .any(|rel| rel == daumhost_core::update::RELEASE_FILE);
-                let backup = if records_manifest {
-                    backup
-                } else {
-                    self.data_dir.join("update-backup").join("desktop.bak")
-                };
-                if backup.is_file() {
-                    daumhost_core::update::replace_file_atomic(&backup, desktop_dst)?;
-                    desktop_restored = true;
-                }
+            } else if let Some(exe) = desktop_exe.as_deref() {
+                let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
+                let desktop_install = install_dir.join(desktop_rel);
+                let same = same_path(exe, &desktop_install)
+                    || fs::canonicalize(exe).ok().zip(fs::canonicalize(&desktop_install).ok())
+                        .is_some_and(|(a, b)| same_path(&a, &b));
+                // No external desktop backup was recorded, so never guess an alias destination.
+                desktop_restored = same && receipt.files.iter().any(|rel| rel == desktop_rel);
             }
             Ok(())
         });
