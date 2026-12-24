@@ -720,6 +720,31 @@ impl DaemonApp {
             .unwrap_or_default()
     }
 
+    pub fn set_update_channel(&self, channel: daumhost_core::update::UpdateChannel) -> CoreResult<()> {
+        let _operation = self.update_lock.try_lock()
+            .map_err(|_| CoreError::InvalidInput("更新正在进行，请完成后再切换通道".into()))?;
+        {
+            let mut rt = self.runtime.write().unwrap();
+            if rt.update.pending_version.is_some() {
+                return Err(CoreError::InvalidInput("已有变更等待重启生效，暂不能切换通道".into()));
+            }
+            let mut next = rt.config.clone();
+            next.update_channel = channel;
+            self.save_config_locked(&next)?;
+            rt.config = next;
+            rt.update.available = None;
+            rt.update.state = "idle".into();
+            rt.update.at = None;
+            rt.update.message = if channel == daumhost_core::update::UpdateChannel::Stable {
+                "已切换至稳定版通道，请检查更新"
+            } else {
+                "已切换至预览版通道，请检查更新"
+            }.into();
+        }
+        self.note("update", &format!("更新通道：{}", channel.as_str()));
+        Ok(())
+    }
+
     pub async fn check_for_updates(&self) -> CoreResult<Option<UpdateCandidate>> {
         let _operation = self.update_lock.try_lock()
             .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
@@ -729,6 +754,8 @@ impl DaemonApp {
                 return Err(CoreError::InvalidInput("已有变更等待重启生效".into()));
             }
             rt.update.state = "checking".into();
+            // A candidate from a previous successful check must not survive a failed re-check.
+            rt.update.available = None;
             rt.update.at = Some(now_ms());
             rt.update.message = "正在检查 GitHub Releases 更新...".into();
             (
@@ -771,7 +798,7 @@ impl DaemonApp {
                 Ok(Some(cand))
             }
             Ok(None) => {
-                let msg = format!("当前已是最新{} ({current_ver})", if channel == daumhost_core::update::UpdateChannel::Preview { "预览版" } else { "稳定版" });
+                let msg = format!("当前通道未发现可安装的更新（运行版本 {current_ver}）");
                 {
                     let mut rt = self.runtime.write().unwrap();
                     rt.update.state = "latest".into();
@@ -831,9 +858,12 @@ impl DaemonApp {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root_dir.clone());
+        // Metadata checks are short, but downloading complete binaries needs a larger
+        // total time budget. Still abort if the connection stops delivering data.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(15 * 60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let current_ver = env!("CARGO_PKG_VERSION");
@@ -890,8 +920,9 @@ impl DaemonApp {
         .await;
 
         match outcome {
-            Ok(res) => {
+            Ok(mut res) => {
                 let mut desktop_updated = false;
+                let mut desktop_failed = false;
                 if !res.rolled_back {
                     let desktop_rel = if cfg!(windows) {
                         "daumhost-desktop.exe"
@@ -919,6 +950,7 @@ impl DaemonApp {
                                             self.note("update", "桌面客户端已原地更新，重启后生效");
                                         }
                                         Err(e) => {
+                                            desktop_failed = true;
                                             self.note("update", &format!("原地更新桌面客户端失败：{e}"));
                                         }
                                     }
@@ -928,15 +960,18 @@ impl DaemonApp {
                     }
                 }
                 let rb = has_rollback_backup(&self.data_dir);
+                let message = if res.rolled_back {
+                    res.message.clone()
+                } else if desktop_failed {
+                    format!("后台文件已写入 {}，但桌面客户端更新失败；建议先回滚", res.version)
+                } else {
+                    format!("已写入版本 {}，重启后生效", res.version)
+                };
                 {
                     let mut rt = self.runtime.write().unwrap();
                     rt.update.state = if res.rolled_back { "rolled_back" } else { "installed" }.into();
                     rt.update.at = Some(now_ms());
-                    rt.update.message = if res.rolled_back {
-                        res.message.clone()
-                    } else {
-                        format!("已写入版本 {}，重启后生效", res.version)
-                    };
+                    rt.update.message = message.clone();
                     rt.update.rollback_version = rb;
                     if !res.rolled_back {
                         rt.update.pending_version = Some(res.version.clone());
@@ -945,7 +980,8 @@ impl DaemonApp {
                         rt.desktop_updated = desktop_updated;
                     }
                 }
-                self.note("update", &res.message);
+                self.note("update", &message);
+                res.message = message;
                 Ok(res)
             }
             Err(e) => {
@@ -1310,6 +1346,7 @@ impl DaemonApp {
             "update": rt.update,
             "updateChannel": rt.config.update_channel.as_str(),
             "version": { "name": env!("CARGO_PKG_VERSION"), "kind": "rust-daemon", "at": self.exe_at },
+            "desktopVersion": std::env::var("DAUMHOST_DESKTOP_VERSION").ok().filter(|v| !v.is_empty()),
             "autoUpdate": rt.config.auto_update,
             "clipboard": {
                 "on": rt.config.clipboard,

@@ -1243,10 +1243,10 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
   const fromGit = state.version?.kind === 'git';
   const uText =
     ({
-      idle: '尚未检查更新',
+      idle: u.message || '尚未检查更新',
       checking: '正在检查更新…',
-      current: '已是最新版本',
-      latest: '已是最新版本'
+      current: u.message || '当前通道未发现可安装的更新',
+      latest: u.message || '当前通道未发现可安装的更新'
     }[u.state] ?? u.message) + (u.at && !going ? `（${formatClock(u.at)}）` : '');
 
   const run = async (path: string, body?: unknown, sensitive = false, expectState = true) => {
@@ -1316,7 +1316,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
           <div className="ctl">
             <SegControl
               value={channel}
-              disabled={busy || going || restartRequested}
+              disabled={busy || going || restartRequested || canRestart}
               options={[
                 { value: 'stable', label: '稳定版' },
                 { value: 'preview', label: '预览版' }
@@ -1330,7 +1330,8 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
           <div className="text">
             <b id="u-state" role="status">{restartRequested ? '已请求重启，等待后台重新连接…' : busy && !going ? '正在请求后台…' : uText}</b>
             <small id="version">
-              {`当前版本 ${state.version.name}`}
+              {`${fromGit ? '当前版本' : '后台版本'} ${state.version.name}`}
+              {state.desktopVersion ? `；桌面版本 ${state.desktopVersion}` : ''}
               {fromGit && state.version.at ? `，提交于${formatDay(state.version.at)}` : ''}
               {pendingVersion ? `；重启后切换至 ${pendingVersion}` : ''}
               {state.deviceFingerprint ? `，指纹 ${state.deviceFingerprint.slice(0, 12)}` : ''}

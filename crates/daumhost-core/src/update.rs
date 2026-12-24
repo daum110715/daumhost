@@ -316,10 +316,14 @@ pub fn select_github_release(
         if ver <= cur {
             continue;
         }
-        let manifest_asset = rel
+        let Some(manifest_asset) = rel
             .assets
             .iter()
-            .find(|a| a.name == RELEASE_FILE || a.name == "daumhost-manifest.json")?;
+            .find(|a| a.name == RELEASE_FILE || a.name == "daumhost-manifest.json")
+        else {
+            // An incomplete release is not installable, but other listed releases may be.
+            continue;
+        };
         let mut assets_map = BTreeMap::new();
         for a in &rel.assets {
             assets_map.insert(a.name.clone(), a.browser_download_url.clone());
@@ -917,6 +921,23 @@ mod tests {
         let preview = select_github_release(&releases, "0.9.0", UpdateChannel::Preview).unwrap();
         assert_eq!(preview.version, "0.9.2-rc.1");
         assert!(preview.prerelease);
+
+        // A newer release without a manifest must neither mask nor erase a valid candidate.
+        let mut incomplete = releases[1].clone();
+        incomplete.tag_name = "v0.9.3".into();
+        incomplete.assets.clear();
+        for index in [0, releases.len()] {
+            let mut mixed = releases.clone();
+            mixed.insert(index, incomplete.clone());
+            assert_eq!(
+                select_github_release(&mixed, "0.9.0", UpdateChannel::Stable).unwrap().version,
+                "0.9.1"
+            );
+            assert_eq!(
+                select_github_release(&mixed, "0.9.0", UpdateChannel::Preview).unwrap().version,
+                "0.9.2-rc.1"
+            );
+        }
     }
 
     #[tokio::test]

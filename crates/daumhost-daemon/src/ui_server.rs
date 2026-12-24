@@ -942,23 +942,11 @@ async fn post_update_channel(
         Ok(ch) => ch,
         Err(e) => return err_400(e),
     };
-    {
-        let mut rt = st.app.runtime.write().unwrap();
-        if matches!(rt.update.state.as_str(), "checking" | "downloading" | "installing") {
-            return err_400("更新正在进行，请完成后再切换通道");
-        }
-        let mut next = rt.config.clone();
-        next.update_channel = parsed;
-        if st.app.save_config_locked(&next).is_err() {
-            return config_save_failed();
-        }
-        rt.config = next;
-        rt.update.available = None;
-        rt.update.state = "idle".into();
-        rt.update.message = format!("更新通道已切换为 {}", parsed.as_str());
+    match st.app.set_update_channel(parsed) {
+        Ok(()) => Json(st.app.ui_state_json()).into_response(),
+        Err(daumhost_core::error::CoreError::Io(_) | daumhost_core::error::CoreError::Json(_)) => config_save_failed(),
+        Err(e) => err_400(e),
     }
-    st.app.note("update", &format!("更新通道：{}", parsed.as_str()));
-    Json(st.app.ui_state_json()).into_response()
 }
 
 async fn post_update_check(State(st): State<UiState>, headers: HeaderMap) -> Response {

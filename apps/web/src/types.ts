@@ -257,6 +257,7 @@ export interface DaemonUiState {
   update: UpdateRuntimeState;
   updateChannel?: 'stable' | 'preview';
   version: { name: string; kind: string; at?: number | null };
+  desktopVersion?: string | null;
   autoUpdate: boolean;
   clipboard: { on: boolean; last: unknown; going: unknown; waiting: unknown };
   theme: ThemeName;

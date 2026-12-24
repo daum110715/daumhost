@@ -1083,6 +1083,8 @@ fn spawn_daemon_process(port: u16, #[cfg(windows)] job: Option<usize>) -> Option
     let bin = resolve_daemon_binary();
     let mut cmd = Command::new(&bin);
     cmd.env("DAUMHOST_SUPERVISED", "1");
+    // Report the running desktop binary's own version, rather than assuming it matches daumhostd.
+    cmd.env("DAUMHOST_DESKTOP_VERSION", env!("CARGO_PKG_VERSION"));
     if let Some(cur_exe) = canonical_desktop_exe() {
         cmd.env("DAUMHOST_DESKTOP_EXE", cur_exe);
     }
