@@ -1,5 +1,5 @@
 use crate::error::{CoreError, CoreResult};
-use crate::workspace::safe_rel;
+use crate::workspace::{safe_rel, same_path};
 use base64::Engine;
 use ed25519_dalek::{pkcs8::DecodePublicKey, Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -171,6 +172,13 @@ pub struct UpdateRollbackRecord {
     pub created_files: Vec<String>,
     #[serde(default)]
     pub rolled_back: bool,
+    /// Set before any replacement and cleared only after a complete install or restore.
+    #[serde(default)]
+    pub recovery_required: bool,
+    /// The separately located desktop executable backed up in backup_dir. Bind the
+    /// receipt to that installation so another desktop cannot consume its backup.
+    #[serde(default)]
+    pub desktop_alias_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,11 +462,15 @@ pub async fn apply_github_update<F>(
     data_dir: &Path,
     current_version: &str,
     pubkey_pem: &str,
+    desktop_exe: Option<&Path>,
     self_check: F,
 ) -> CoreResult<UpdateApplyOutcome>
 where
     F: FnOnce(&Path, &ReleaseManifest) -> CoreResult<()>,
 {
+    if has_recovery_required(data_dir) {
+        return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚".into()));
+    }
     // 1. Download and verify Ed25519-signed release manifest
     let manifest_resp = client
         .get(&candidate.manifest_url)
@@ -492,6 +504,22 @@ where
             "release manifest contains no files for platform {target_platform}"
         )));
     }
+
+    let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
+    let desktop_install = install_dir.join(desktop_rel);
+    // A launched desktop is part of the same transaction, not an optional best-effort copy.
+    // Require its signed platform asset before touching installed files.
+    let desktop_alias = if let Some(exe) = desktop_exe {
+        if !exe.is_absolute() {
+            return Err(CoreError::InvalidInput("桌面客户端路径不是绝对路径，未安装更新".into()));
+        }
+        if !target_files.iter().any(|(rel, _)| rel.as_str() == desktop_rel) {
+            return Err(CoreError::NotFound("发布缺少当前平台的桌面客户端，未安装更新".into()));
+        }
+        (!same_path(exe, &desktop_install)).then_some(exe)
+    } else {
+        None
+    };
 
     let staging_dir = data_dir
         .join("update-staging")
@@ -604,6 +632,11 @@ where
         }
     }
 
+    if let Some(alias) = desktop_alias {
+        // Back up the real desktop binary before modifying either installation.
+        fs::copy(alias, backup_dir.join("desktop-alias.bak"))?;
+    }
+
     let release_dst = install_dir.join(RELEASE_FILE);
     if release_dst.exists() {
         fs::copy(&release_dst, backup_dir.join(RELEASE_FILE))?;
@@ -621,6 +654,8 @@ where
         files: backed_up.clone(),
         created_files,
         rolled_back: false,
+        recovery_required: true,
+        desktop_alias_path: desktop_alias.map(Path::to_path_buf),
     };
     store_rollback_record(data_dir, &record)?;
 
@@ -644,7 +679,14 @@ where
         for rel_path in &obsolete_files {
             let _ = fs::remove_file(install_dir.join(rel_path));
         }
-        Ok(())
+        if let Some(alias) = desktop_alias {
+            replace_file_atomic(&desktop_install, alias)
+                .map_err(|err| CoreError::Internal(format!("桌面客户端原地更新失败：{err}")))?;
+        }
+        let mut complete = record.clone();
+        complete.recovery_required = false;
+        store_rollback_record(data_dir, &complete)
+
     })();
 
     let _ = fs::remove_dir_all(&staging_dir);
@@ -657,7 +699,15 @@ where
             message: format!("已更新至版本 {}", manifest.version),
         }),
         Err(err) => {
-            finish_rollback(install_dir, data_dir, record, |_| Ok(()))?;
+            if let Err(restore_err) = finish_rollback(install_dir, data_dir, record, |receipt| {
+                if let Some(alias) = desktop_alias {
+                    restore_desktop_alias(Path::new(&receipt.backup_dir), alias)?;
+                }
+                Ok(())
+            }) {
+                return Err(CoreError::RecoveryRequired(format!("安装失败（{err}）；自动回滚未完成（{restore_err}），必须先恢复旧版")));
+            }
+
             Ok(UpdateApplyOutcome {
                 version: current_version.to_string(),
                 rolled_back: true,
@@ -678,7 +728,8 @@ pub fn rollback_last_update(
         return Err(CoreError::NotFound("该备份已回滚，不能重复执行".into()));
     }
     let from_version = record.from_version.clone();
-    finish_rollback(install_dir, data_dir, record, restore_desktop)?;
+    finish_rollback(install_dir, data_dir, record, restore_desktop)
+        .map_err(|err| CoreError::RecoveryRequired(err.to_string()))?;
     Ok(from_version)
 }
 
@@ -696,6 +747,19 @@ fn store_rollback_record(data_dir: &Path, record: &UpdateRollbackRecord) -> Core
     result
 }
 
+pub fn has_recovery_required(data_dir: &Path) -> bool {
+    match read_rollback_record(data_dir) {
+        Ok(record) => !record.rolled_back && record.recovery_required,
+        // A present but unreadable receipt or an interrupted receipt publication is not
+        // evidence that installation/recovery succeeded. Fail closed until repaired.
+        Err(_) => data_dir.join("rollback.json").exists()
+            || data_dir.join("rollback.stage").exists()
+            || fs::read_dir(data_dir).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("rollback.json.old-"))
+            }),
+    }
+}
+
 pub fn has_rollback_backup(data_dir: &Path) -> Option<String> {
     let record = read_rollback_record(data_dir).ok()?;
     (!record.rolled_back && Path::new(&record.backup_dir).is_dir()).then_some(record.from_version)
@@ -707,9 +771,17 @@ fn finish_rollback(
     mut record: UpdateRollbackRecord,
     restore_desktop: impl FnOnce(&UpdateRollbackRecord) -> CoreResult<()>,
 ) -> CoreResult<()> {
+    // Persist recovery intent before any restore; a failed or interrupted rollback must
+    // never be mistaken for a completed installation by the next daemon process.
+    record.recovery_required = true;
+    store_rollback_record(data_dir, &record)?;
+    if record.desktop_alias_path.is_some() && !Path::new(&record.backup_dir).join("desktop-alias.bak").is_file() {
+        return Err(CoreError::NotFound("回滚备份缺少桌面客户端".into()));
+    }
     restore_backup(install_dir, &record)?;
     restore_desktop(&record)?;
     record.rolled_back = true;
+    record.recovery_required = false;
     store_rollback_record(data_dir, &record)
 }
 
@@ -739,6 +811,39 @@ fn restore_backup(install_dir: &Path, record: &UpdateRollbackRecord) -> CoreResu
         }
     }
     Ok(())
+}
+
+// If an alias replacement failed before changing the old file, avoid replacing the
+// already-correct executable again (e.g. its directory may be locked on Windows).
+pub fn restore_desktop_alias(backup_dir: &Path, dst: &Path) -> CoreResult<()> {
+    let backup = backup_dir.join("desktop-alias.bak");
+    if !backup.is_file() {
+        return Err(CoreError::NotFound("回滚备份缺少桌面客户端".into()));
+    }
+    if files_equal(&backup, dst).unwrap_or(false) {
+        return Ok(());
+    }
+    replace_file_atomic(&backup, dst)
+}
+
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let mut a = fs::File::open(a)?;
+    let mut b = fs::File::open(b)?;
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut aa = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let n = a.read(&mut aa)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut bb[..n])?;
+        if aa[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 pub fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
@@ -960,6 +1065,14 @@ mod tests {
                 executable: false,
             },
         );
+        let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
+        files.insert(desktop_rel.into(), ReleaseFileEntry {
+            sha256: sha256_hex(&new_payload),
+            size: new_payload.len() as u64,
+            asset: Some("daumhostd-linux.bin".into()),
+            platform: None,
+            executable: false,
+        });
         let manifest = ReleaseManifest {
             name: "daumhost".into(),
             version: "0.9.2-rc.1".into(),
@@ -1071,6 +1184,7 @@ mod tests {
             &data_dir,
             "0.9.0",
             &pub_pem,
+            None,
             |_dir, _m| Err(CoreError::Internal("simulated startup crash".into())),
         )
         .await
@@ -1081,7 +1195,32 @@ mod tests {
             b"old-v0.9.0"
         );
 
-        // 2. Passing self-check installs cleanly and supports manual rollback
+        assert!(!has_recovery_required(&data_dir));
+
+        // A failed replacement of the separately installed desktop must roll the entire
+        // update back. Force an ordinary local I/O error by occupying the copy destination.
+        let alias_dir = tmp.path().join("desktop");
+        fs::create_dir(&alias_dir).unwrap();
+        let alias = alias_dir.join(desktop_rel);
+        let blocked = alias.with_extension("new.tmp");
+        fs::write(&alias, b"old-desktop").unwrap();
+        fs::create_dir(&blocked).unwrap();
+
+        let alias_failed = apply_github_update(
+            &client, &cand, &install_dir, &data_dir, "0.9.0", &pub_pem,
+            Some(&alias), |_, _| Ok(()),
+        ).await.unwrap();
+        assert!(alias_failed.rolled_back);
+        assert_eq!(alias_failed.version, "0.9.0");
+        assert!(alias_failed.message.contains("桌面客户端原地更新失败"));
+        assert_eq!(fs::read(install_dir.join("daumhostd.bin")).unwrap(), b"old-v0.9.0");
+        assert!(!install_dir.join(RELEASE_FILE).exists());
+        assert_eq!(fs::read(&alias).unwrap(), b"old-desktop");
+        assert!(!has_recovery_required(&data_dir));
+        assert!(has_rollback_backup(&data_dir).is_none());
+        fs::remove_dir(&blocked).unwrap();
+
+        // 2. Passing self-check installs both binaries and supports manual rollback.
         let ok_out = apply_github_update(
             &client,
             &cand,
@@ -1089,6 +1228,7 @@ mod tests {
             &data_dir,
             "0.9.0",
             &pub_pem,
+            Some(&alias),
             |dir, _m| {
                 assert_eq!(fs::read(dir.join("daumhostd.bin")).unwrap(), new_payload);
                 Ok(())
@@ -1103,13 +1243,28 @@ mod tests {
             new_payload
         );
 
+        assert_eq!(fs::read(&alias).unwrap(), new_payload);
+        assert!(!has_recovery_required(&data_dir));
+        fs::create_dir(&blocked).unwrap();
         let desktop_failure = rollback_last_update(&install_dir, &data_dir, |receipt| {
             assert_eq!(receipt.from_version, "0.9.0");
-            Err(CoreError::Internal("desktop file restore failed".into()))
+            assert_eq!(receipt.desktop_alias_path.as_deref(), Some(alias.as_path()));
+            restore_desktop_alias(Path::new(&receipt.backup_dir), &alias)
         });
         assert!(desktop_failure.is_err());
+        assert!(has_recovery_required(&data_dir));
         assert_eq!(has_rollback_backup(&data_dir).as_deref(), Some("0.9.0"));
-        let reverted = rollback_last_update(&install_dir, &data_dir, |_| Ok(())).unwrap();
+        let blocked_update = apply_github_update(
+            &client, &cand, &install_dir, &data_dir, "0.9.0", &pub_pem,
+            Some(&alias), |_, _| Ok(()),
+        ).await;
+        assert!(blocked_update.is_err());
+        fs::remove_dir(&blocked).unwrap();
+        let reverted = rollback_last_update(&install_dir, &data_dir, |receipt| {
+            restore_desktop_alias(Path::new(&receipt.backup_dir), &alias)
+        }).unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), b"old-desktop");
+        assert!(!has_recovery_required(&data_dir));
         assert_eq!(reverted, "0.9.0");
         assert!(!install_dir.join(RELEASE_FILE).exists());
         assert!(has_rollback_backup(&data_dir).is_none());

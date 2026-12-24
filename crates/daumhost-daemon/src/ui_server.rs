@@ -970,7 +970,19 @@ async fn post_update_apply(State(st): State<UiState>, headers: HeaderMap) -> Res
             "state": st.app.ui_state_json(),
         }))
         .into_response(),
-        Err(e) => err_400(e),
+        Err(e) => {
+            let state = st.app.ui_state_json();
+            if state["update"]["state"] == "recovery_required" {
+                Json(serde_json::json!({
+                    "ok": false,
+                    "recovery_required": true,
+                    "error": e.to_string(),
+                    "state": state,
+                })).into_response()
+            } else {
+                err_400(e)
+            }
+        }
     }
 }
 
@@ -993,7 +1005,10 @@ async fn post_update_restart(State(st): State<UiState>, headers: HeaderMap) -> R
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    st.app.runtime.write().unwrap().quitting = true;
+    let desktop_updated = match st.app.begin_update_restart() {
+        Ok(updated) => updated,
+        Err(e) => return err_400(e),
+    };
     if let Some(ref sup) = *st.app.tunnel.lock().unwrap() {
         sup.stop();
     }
@@ -1013,7 +1028,6 @@ async fn post_update_restart(State(st): State<UiState>, headers: HeaderMap) -> R
     } else {
         std::env::current_exe().unwrap_or(updated_bin)
     };
-    let desktop_updated = st.app.runtime.read().unwrap().desktop_updated;
     let exit_code = if desktop_updated { 43 } else { 42 };
     let args: Vec<String> = std::env::args().skip(1).collect();
 

@@ -1232,13 +1232,14 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
   const channel = state.updateChannel ?? state.config.updateChannel ?? 'stable';
   const u = state.update;
   const going = ['checking', 'downloading', 'installing'].includes(u.state);
+  const recoveryRequired = u.state === 'recovery_required';
   // Old daemons report only the update state and leave a stale rollback button.
   const legacyPending = u.state === 'rolled_back'
     ? (u.rollback_version !== state.version.name && u.rollback_version ? u.rollback_version : null)
     : null;
-  const pendingVersion = u.pending_version === undefined ? legacyPending : u.pending_version;
-  const canRestart = Boolean(pendingVersion) ||
-    (u.pending_version === undefined && ['installed', 'restart_required'].includes(u.state));
+  const pendingVersion = recoveryRequired ? null : (u.pending_version === undefined ? legacyPending : u.pending_version);
+  const canRestart = !recoveryRequired && (Boolean(pendingVersion) ||
+    (u.pending_version === undefined && ['installed', 'restart_required'].includes(u.state)));
   const canRollback = Boolean(u.rollback_version && u.state !== 'rolled_back');
   const fromGit = state.version?.kind === 'git';
   const uText =
@@ -1285,9 +1286,11 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
           <span className="text">
             <b>自动更新</b>
             <small id="u-hint">
-              {fromGit
-                ? '跟随仓库的新版本自动更新；仓库中有本地改动时不更新'
-                : '有新版本时自动下载并安装；有任务运行时，等任务结束后再更新'}
+              {recoveryRequired
+                ? '恢复旧版本前不会自动更新'
+                : fromGit
+                  ? '跟随仓库的新版本自动更新；仓库中有本地改动时不更新'
+                  : '有新版本时自动下载并安装；有任务运行时，等任务结束后再更新'}
             </small>
           </span>
           <input
@@ -1295,7 +1298,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
             id="autoupdate"
             role="switch"
             checked={flyingUpdate ?? state.autoUpdate}
-            disabled={busy || going || restartRequested}
+            disabled={busy || going || restartRequested || recoveryRequired}
             onChange={async (e) => {
               const on = e.target.checked;
               setFlyingUpdate(on);
@@ -1316,7 +1319,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
           <div className="ctl">
             <SegControl
               value={channel}
-              disabled={busy || going || restartRequested || canRestart}
+              disabled={busy || going || restartRequested || canRestart || recoveryRequired}
               options={[
                 { value: 'stable', label: '稳定版' },
                 { value: 'preview', label: '预览版' }
@@ -1342,12 +1345,12 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               type="button"
               id="u-check"
               className={going ? 'pending' : undefined}
-              disabled={busy || going || restartRequested || canRestart}
+              disabled={busy || going || restartRequested || canRestart || recoveryRequired}
               onClick={() => void run('/update/check')}
             >
               立即检查
             </button>
-            {u.available && !canRestart && (
+            {u.available && !canRestart && !recoveryRequired && (
               <button
                 type="button"
                 className="primary"
@@ -1370,6 +1373,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
             {canRollback && (
               <button
                 type="button"
+                className={recoveryRequired ? 'primary' : undefined}
                 disabled={busy || going || restartRequested}
                 onClick={() => void run('/update/rollback', undefined, true)}
               >

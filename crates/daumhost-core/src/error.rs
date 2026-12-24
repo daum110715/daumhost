@@ -20,6 +20,8 @@ pub enum CoreError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Internal(String),
+    #[error("{0}")]
+    RecoveryRequired(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

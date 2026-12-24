@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Exercise update discovery through the real daemon, with no remote calls or installations.
+// Exercise update discovery and recovery via a local real daemon and isolated data fixtures.
+import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -18,6 +19,7 @@ assert.equal(version.status, 0, version.stderr);
 const parsed = version.stdout.match(/(\d+)\.(\d+)\.(\d+)/);
 assert.ok(parsed, version.stdout);
 const [major, minor, patch] = parsed.slice(1).map(Number);
+const runningVersion = version.stdout.trim().split(/\s+/).at(-1);
 const stable = `${major}.${minor}.${patch + 1}`;
 const preview = `${major}.${minor}.${patch + 2}-preview.1`;
 const incomplete = `${major}.${minor}.${patch + 3}`;
@@ -45,10 +47,18 @@ let failed = false;
 let delay = 0;
 let apiBase;
 let assetRequests = 0;
+let signedFixture = null;
 const server = http.createServer(async (req, res) => {
   if (!req.url.startsWith('/repos/daum110715/daumhost/releases')) {
     assetRequests++;
-    res.writeHead(404).end();
+    const data = signedFixture?.assets.get(req.url);
+    if (data) res.writeHead(200).end(data);
+    else res.writeHead(404).end();
+    return;
+  }
+  if (signedFixture) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify([signedFixture.release]));
     return;
   }
   if (delay) await sleep(delay);
@@ -89,6 +99,8 @@ try {
       no_proxy: '127.0.0.1,localhost',
       DAUMHOST_UPDATE_API_BASE: apiBase,
       DAUMHOST_UPDATE_INSTALL_DIR: tmp,
+      DAUMHOST_DESKTOP_EXE: '',
+      DAUMHOST_SUPERVISED: '0',
       DAUMHOST_DESKTOP_VERSION: desktopVersion,
     },
     stdio: ['ignore', 'ignore', 'inherit'],
@@ -153,6 +165,163 @@ try {
   assert.equal(previewCheck.json.update.available.version, preview);
   assert.equal(assetRequests, 0);
   console.log('PASS: incomplete releases, failed re-check, concurrent channel switch, preview selection; no asset downloads');
+
+  // Install only ordinary fixture data through the signed updater, with a real I/O
+  // blocker preventing the external desktop copy. No actual application is installed.
+  const stopped = once(daemon, 'exit');
+  daemon.kill();
+  await stopped;
+  const aliasCase = path.join(tmp, 'alias-case');
+  const aliasData = path.join(aliasCase, 'data');
+  const aliasInstall = path.join(aliasCase, 'install');
+  const desktopDir = path.join(aliasCase, 'desktop');
+  const desktopRel = `daumhost-desktop${ext}`;
+  const aliasPath = path.join(desktopDir, desktopRel);
+  for (const dir of [aliasData, aliasInstall, desktopDir]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(aliasData, 'config.json'), JSON.stringify({ autoUpdate: false, autostart: false, shortcut: false }));
+  fs.writeFileSync(path.join(aliasInstall, 'fixture-only.txt'), 'old-backend-fixture');
+  fs.writeFileSync(aliasPath, 'old-desktop-fixture');
+  fs.mkdirSync(path.join(desktopDir, 'daumhost-desktop.new.tmp'));
+  const keys = crypto.generateKeyPairSync('ed25519');
+  const payload = Buffer.from('new-fixture-file');
+  const payloadInfo = {
+    sha256: crypto.createHash('sha256').update(payload).digest('hex'),
+    size: payload.length, asset: 'fixture.bin', executable: false,
+  };
+  const manifest = JSON.stringify({ name: 'daumhost', version: stable, channel: 'stable',
+    files: { 'fixture-only.txt': payloadInfo, [desktopRel]: payloadInfo },
+  });
+  const envelope = JSON.stringify({ manifest,
+    signature: crypto.sign(null, Buffer.from(manifest), keys.privateKey).toString('base64'),
+  });
+  signedFixture = {
+    release: { tag_name: `v${stable}`, assets: [
+      { name: 'release.json', browser_download_url: apiBase + '/fixture/release.json' },
+      { name: 'fixture.bin', browser_download_url: apiBase + '/fixture/fixture.bin' },
+    ] },
+    assets: new Map([['/fixture/release.json', envelope], ['/fixture/fixture.bin', payload]]),
+  };
+  daemon = spawn(daemonBin, [
+    '--port', String(workerPort), '--ui-port', String(uiPort),
+    '--data-dir', aliasData, '--web-dist', path.resolve('apps/web/dist'),
+  ], {
+    cwd: aliasCase,
+    env: { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+      DAUMHOST_UPDATE_API_BASE: apiBase, DAUMHOST_UPDATE_INSTALL_DIR: aliasInstall,
+      DAUMHOST_DESKTOP_EXE: aliasPath, DAUMHOST_SUPERVISED: '0',
+      DAUMHOST_UPDATE_PUBKEY: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const aliasDeadline = Date.now() + 15000;
+  while (true) {
+    try { next = await state(); break; } catch (e) {
+      if (daemon.exitCode !== null || Date.now() >= aliasDeadline) throw e;
+      await sleep(100);
+    }
+  }
+  assert.equal((await post('/update/check')).json.update.available.version, stable);
+  const fixtureIndex = await (await fetch(base + '/')).text();
+  const fixtureToken = fixtureIndex.match(/__DAUMHOST_LOCAL_TOKEN__=(".*?")/);
+  assert.ok(fixtureToken);
+  const applyFixture = await fetch(base + '/update/apply', {
+    method: 'POST',
+    headers: { 'x-daumhost': '1', 'x-shell-local': JSON.parse(fixtureToken[1]) },
+    signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(applyFixture.status, 200);
+  const aliasResult = await applyFixture.json();
+  assert.equal(aliasResult.ok, false);
+  assert.equal(aliasResult.outcome.rolled_back, true);
+  assert.equal(aliasResult.state.update.state, 'rolled_back');
+  assert.equal(aliasResult.state.update.pending_version, null);
+  assert.equal(aliasResult.state.update.rollback_version, null);
+  assert.equal(fs.readFileSync(path.join(aliasInstall, 'fixture-only.txt'), 'utf8'), 'old-backend-fixture');
+  assert.equal(fs.readFileSync(aliasPath, 'utf8'), 'old-desktop-fixture');
+  assert.equal(fs.existsSync(path.join(aliasInstall, 'release.json')), false);
+  assert.ok(assetRequests > 0);
+  const priorAssetRequests = assetRequests;
+  console.log('PASS: desktop copy I/O error returns ok:false, rolls back both fixtures, and never schedules restart');
+  const aliasStopped = once(daemon, 'exit');
+  daemon.kill();
+  await aliasStopped;
+  signedFixture = null;
+
+  // Restart only this test daemon with a persisted interrupted-install receipt. The
+  // local recovery fixture must block normal update/restart, but allow a manual restore.
+  const backupDir = path.join(tmp, 'backup-recovery-fixture');
+  fs.mkdirSync(backupDir);
+  fs.writeFileSync(path.join(backupDir, 'recovery-fixture.txt'), 'old-file');
+  fs.writeFileSync(path.join(tmp, 'recovery-fixture.txt'), 'new-file');
+  fs.writeFileSync(path.join(dataDir, 'rollback.json'), JSON.stringify({
+    from_version: runningVersion,
+    to_version: stable,
+    backup_dir: backupDir,
+    files: ['recovery-fixture.txt'],
+    created_files: [],
+    rolled_back: false,
+    recovery_required: true,
+    desktop_alias_path: null,
+  }));
+  daemon = spawn(daemonBin, [
+    '--port', String(workerPort), '--ui-port', String(uiPort),
+    '--data-dir', dataDir, '--web-dist', path.resolve('apps/web/dist'),
+  ], {
+    cwd: tmp,
+    env: {
+      ...process.env,
+      NO_PROXY: '127.0.0.1,localhost',
+      no_proxy: '127.0.0.1,localhost',
+      DAUMHOST_UPDATE_API_BASE: apiBase,
+      DAUMHOST_UPDATE_INSTALL_DIR: tmp,
+      DAUMHOST_DESKTOP_EXE: '',
+      DAUMHOST_SUPERVISED: '0',
+    },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const recoveryDeadline = Date.now() + 15000;
+  while (true) {
+    try { next = await state(); break; } catch (e) {
+      if (daemon.exitCode !== null || Date.now() >= recoveryDeadline) throw e;
+      await sleep(100);
+    }
+  }
+  assert.equal(next.update.state, 'recovery_required');
+  assert.equal(next.update.pending_version, null);
+  assert.equal(next.update.available, null);
+  assert.equal(next.update.rollback_version, runningVersion);
+  assert.equal((await post('/update/check')).status, 400);
+  assert.equal((await post('/update/channel', { channel: 'stable' })).status, 400);
+  // The token belongs to the isolated fixture daemon, not a user's application.
+  const index = await (await fetch(base + '/')).text();
+  const localToken = index.match(/__DAUMHOST_LOCAL_TOKEN__=(".*?")/);
+  assert.ok(localToken);
+  const authorized = async (route) => {
+    const res = await fetch(base + route, {
+      method: 'POST',
+      headers: { 'x-daumhost': '1', 'x-shell-local': JSON.parse(localToken[1]) },
+      signal: AbortSignal.timeout(5000),
+    });
+    return { status: res.status, json: await res.json() };
+  };
+  const refusedRestart = await authorized('/update/restart');
+  assert.equal(refusedRestart.status, 400);
+  const refusedApply = await authorized('/update/apply');
+  assert.equal(refusedApply.json.ok, false);
+  assert.equal(refusedApply.json.recovery_required, true);
+  assert.equal(refusedApply.json.state.update.state, 'recovery_required');
+  assert.equal(daemon.exitCode, null);
+
+  const restored = await authorized('/update/rollback');
+  assert.equal(restored.status, 200);
+  assert.equal(restored.json.ok, true);
+  assert.equal(restored.json.state.update.state, 'rolled_back');
+  assert.equal(restored.json.state.update.pending_version, null);
+  assert.equal(restored.json.state.update.rollback_version, null);
+  assert.equal(fs.readFileSync(path.join(tmp, 'recovery-fixture.txt'), 'utf8'), 'old-file');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'rollback.json'), 'utf8')).recovery_required, false);
+  assert.equal(assetRequests, priorAssetRequests);
+  console.log('PASS: persisted recovery blocks check, channel, apply and restart; rollback restores old fixture');
 } finally {
   if (daemon && daemon.exitCode === null) {
     const exited = once(daemon, 'exit');

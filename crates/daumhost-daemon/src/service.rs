@@ -7,7 +7,7 @@ use daumhost_core::approval::{
 };
 use daumhost_core::config::{AppConfig, ManageMode, WorkspaceEntry};
 use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
-use daumhost_core::update::{apply_github_update, check_github_releases, has_rollback_backup, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
+use daumhost_core::update::{apply_github_update, check_github_releases, has_recovery_required, has_rollback_backup, restore_desktop_alias, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
 use daumhost_core::error::{CoreError, CoreResult};
 use daumhost_core::protocol::{
     BrowseReply, BrowseRequest, ClipSetReply, ClipSetRequest, HelloResponse, JobReply, JobRequest,
@@ -267,6 +267,7 @@ impl DaemonApp {
         let identity = DeviceIdentity::load_or_generate(&data_dir.join("device_key.json"))
             .unwrap_or_else(|_| DeviceIdentity::generate());
         let rollback_version = has_rollback_backup(&data_dir);
+        let recovery_required = has_recovery_required(&data_dir);
         let admin = platform.is_administrator();
         let initial_sample = platform.sample_telemetry();
         let scheduler = JobScheduler::new(config.normalized_parallel());
@@ -342,9 +343,17 @@ impl DaemonApp {
                 worker_error: None,
                 quitting: false,
                 update: UpdateRuntimeState {
-                    state: "idle".into(),
+                    state: if recovery_required { "recovery_required" } else { "idle" }.into(),
                     at: None,
-                    message: String::new(),
+                    message: if recovery_required {
+                        if rollback_version.is_some() {
+                            "上次更新或回滚未完成，请先回滚恢复旧版本".into()
+                        } else {
+                            "上次更新或回滚未完成，且回滚备份不可用，请先修复安装".into()
+                        }
+                    } else {
+                        String::new()
+                    },
                     available: None,
                     rollback_version,
                     pending_version: None,
@@ -478,7 +487,8 @@ impl DaemonApp {
                 interval.tick().await;
                 let (auto_on, quitting) = {
                     let rt = upd_app.runtime.read().unwrap();
-                    (rt.config.auto_update && rt.update.pending_version.is_none(), rt.quitting)
+                    (rt.config.auto_update && rt.update.pending_version.is_none()
+                        && rt.update.state != "recovery_required", rt.quitting)
                 };
                 if quitting {
                     break;
@@ -725,6 +735,12 @@ impl DaemonApp {
             .map_err(|_| CoreError::InvalidInput("更新正在进行，请完成后再切换通道".into()))?;
         {
             let mut rt = self.runtime.write().unwrap();
+            if rt.quitting {
+                return Err(CoreError::InvalidInput("应用正在退出或重启".into()));
+            }
+            if rt.update.state == "recovery_required" {
+                return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚".into()));
+            }
             if rt.update.pending_version.is_some() {
                 return Err(CoreError::InvalidInput("已有变更等待重启生效，暂不能切换通道".into()));
             }
@@ -750,6 +766,12 @@ impl DaemonApp {
             .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
         let (channel, repo) = {
             let mut rt = self.runtime.write().unwrap();
+            if rt.quitting {
+                return Err(CoreError::InvalidInput("应用正在退出或重启".into()));
+            }
+            if rt.update.state == "recovery_required" {
+                return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚".into()));
+            }
             if rt.update.pending_version.is_some() {
                 return Err(CoreError::InvalidInput("已有变更等待重启生效".into()));
             }
@@ -831,6 +853,12 @@ impl DaemonApp {
         }
         let candidate = {
             let rt = self.runtime.read().unwrap();
+            if rt.quitting {
+                return Err(CoreError::InvalidInput("应用正在退出或重启".into()));
+            }
+            if rt.update.state == "recovery_required" {
+                return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚".into()));
+            }
             if rt.update.pending_version.is_some() {
                 return Err(CoreError::InvalidInput("已有变更等待重启生效".into()));
             }
@@ -868,6 +896,8 @@ impl DaemonApp {
             .unwrap_or_else(|_| reqwest::Client::new());
         let current_ver = env!("CARGO_PKG_VERSION");
 
+        let desktop_exe = std::env::var("DAUMHOST_DESKTOP_EXE").ok()
+            .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(PathBuf::from);
         let outcome = apply_github_update(
             &client,
             &candidate,
@@ -875,6 +905,7 @@ impl DaemonApp {
             &self.data_dir,
             current_ver,
             &pubkey,
+            desktop_exe.as_deref(),
             |dir, manifest| {
                 let target_platform = daumhost_core::update::current_target_platform();
                 let selected = daumhost_core::update::select_manifest_files(manifest, &target_platform);
@@ -921,49 +952,13 @@ impl DaemonApp {
 
         match outcome {
             Ok(mut res) => {
-                let mut desktop_updated = false;
-                let mut desktop_failed = false;
-                if !res.rolled_back {
-                    let desktop_rel = if cfg!(windows) {
-                        "daumhost-desktop.exe"
-                    } else {
-                        "daumhost-desktop"
-                    };
-                    if res.files_updated.iter().any(|f| f == desktop_rel) {
-                        if let Ok(desktop_env) = std::env::var("DAUMHOST_DESKTOP_EXE") {
-                            let trimmed = desktop_env.trim();
-                            let desktop_dst = PathBuf::from(trimmed);
-                            let desktop_src = install_dir.join(desktop_rel);
-                            if !trimmed.is_empty() && desktop_src.exists() {
-                                if same_path(&desktop_dst, &desktop_src) {
-                                    desktop_updated = true;
-                                } else {
-                                    let bak_dir = self.data_dir.join("update-backup")
-                                        .join(format!("from-{current_ver}"));
-                                    let backup = fs::copy(&desktop_dst, bak_dir.join("desktop-alias.bak"));
-                                    let installed = backup.map_err(CoreError::from).and_then(|_| {
-                                        daumhost_core::update::replace_file_atomic(&desktop_src, &desktop_dst)
-                                    });
-                                    match installed {
-                                        Ok(()) => {
-                                            desktop_updated = true;
-                                            self.note("update", "桌面客户端已原地更新，重启后生效");
-                                        }
-                                        Err(e) => {
-                                            desktop_failed = true;
-                                            self.note("update", &format!("原地更新桌面客户端失败：{e}"));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
+                // A successful core transaction guarantees that the real desktop was replaced too.
+                let desktop_updated = !res.rolled_back && desktop_exe.is_some()
+                    && res.files_updated.iter().any(|f| f == desktop_rel);
                 let rb = has_rollback_backup(&self.data_dir);
                 let message = if res.rolled_back {
                     res.message.clone()
-                } else if desktop_failed {
-                    format!("后台文件已写入 {}，但桌面客户端更新失败；建议先回滚", res.version)
                 } else {
                     format!("已写入版本 {}，重启后生效", res.version)
                 };
@@ -973,12 +968,10 @@ impl DaemonApp {
                     rt.update.at = Some(now_ms());
                     rt.update.message = message.clone();
                     rt.update.rollback_version = rb;
-                    if !res.rolled_back {
-                        rt.update.pending_version = Some(res.version.clone());
-                        rt.update.available = None;
-                        rt.tray_again = true;
-                        rt.desktop_updated = desktop_updated;
-                    }
+                    rt.update.available = None;
+                    rt.update.pending_version = (!res.rolled_back).then(|| res.version.clone());
+                    rt.tray_again = !res.rolled_back;
+                    rt.desktop_updated = desktop_updated;
                 }
                 self.note("update", &message);
                 res.message = message;
@@ -986,16 +979,48 @@ impl DaemonApp {
             }
             Err(e) => {
                 let msg = format!("更新失败：{e}");
-                {
-                    let mut rt = self.runtime.write().unwrap();
-                    rt.update.state = "error".into();
-                    rt.update.at = Some(now_ms());
-                    rt.update.message = msg.clone();
-                }
-                self.note("update", &msg);
+                self.record_update_error(&msg, matches!(&e, CoreError::RecoveryRequired(_)));
                 Err(e)
             }
         }
+    }
+
+    fn record_update_error(&self, message: &str, force_recovery: bool) {
+        {
+            let mut rt = self.runtime.write().unwrap();
+            let recovery = force_recovery || rt.update.state == "recovery_required"
+                || has_recovery_required(&self.data_dir);
+            rt.update.state = if recovery { "recovery_required" } else { "error" }.into();
+            rt.update.at = Some(now_ms());
+            rt.update.message = message.into();
+            rt.update.rollback_version = has_rollback_backup(&self.data_dir);
+            if recovery {
+                rt.update.available = None;
+                rt.update.pending_version = None;
+                rt.desktop_updated = false;
+                rt.tray_again = false;
+            }
+        }
+        self.note("update", message);
+    }
+
+    // Serialize the update restart with install/rollback and make quitting visible before
+    // releasing the update lock. A mixed installation cannot be restarted as a success.
+    pub fn begin_update_restart(&self) -> CoreResult<bool> {
+        let _operation = self.update_lock.try_lock()
+            .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
+        if self.is_busy_now() {
+            return Err(CoreError::InvalidInput("仍有任务或待审批请求，暂不能重启".into()));
+        }
+        let mut rt = self.runtime.write().unwrap();
+        if rt.update.state == "recovery_required" || has_recovery_required(&self.data_dir) {
+            return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚，不能重启到混合版本".into()));
+        }
+        if rt.quitting {
+            return Err(CoreError::InvalidInput("应用正在退出或重启".into()));
+        }
+        rt.quitting = true;
+        Ok(rt.desktop_updated)
     }
 
     pub fn rollback_update(&self) -> CoreResult<String> {
@@ -1003,6 +1028,9 @@ impl DaemonApp {
             .map_err(|_| CoreError::InvalidInput("已有更新操作正在进行".into()))?;
         if self.is_busy_now() {
             return Err(CoreError::InvalidInput("仍有任务或待审批请求，暂不能回滚".into()));
+        }
+        if self.runtime.read().unwrap().quitting {
+            return Err(CoreError::InvalidInput("应用正在退出或重启".into()));
         }
         if has_rollback_backup(&self.data_dir).is_none() {
             return Err(CoreError::NotFound("没有未使用的回滚备份".into()));
@@ -1023,9 +1051,23 @@ impl DaemonApp {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root_dir.clone());
         let mut desktop_restored = false;
-        let from_ver = rollback_last_update(&install_dir, &self.data_dir, |receipt| {
-            let Some(exe) = std::env::var("DAUMHOST_DESKTOP_EXE").ok()
-                .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else { return Ok(()) };
+        let result = rollback_last_update(&install_dir, &self.data_dir, |receipt| {
+            let desktop_exe = std::env::var("DAUMHOST_DESKTOP_EXE").ok()
+                .map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            // New records explicitly track the external desktop backup. Never silently consume
+            // such a receipt when the daemon was started without its desktop destination.
+            if let Some(original_alias) = receipt.desktop_alias_path.as_deref() {
+                let exe = desktop_exe.as_deref().ok_or_else(|| {
+                    CoreError::InvalidInput("未找到桌面客户端路径，请从原桌面应用发起回滚".into())
+                })?;
+                if !same_path(original_alias, Path::new(exe)) {
+                    return Err(CoreError::InvalidInput("回滚备份属于另一处桌面安装，请从原桌面应用发起回滚".into()));
+                }
+                restore_desktop_alias(Path::new(&receipt.backup_dir), Path::new(exe))?;
+                desktop_restored = true;
+                return Ok(());
+            }
+            let Some(exe) = desktop_exe else { return Ok(()) };
             let desktop_dst = Path::new(&exe);
             let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
             if same_path(desktop_dst, &install_dir.join(desktop_rel)) {
@@ -1045,7 +1087,14 @@ impl DaemonApp {
                 }
             }
             Ok(())
-        })?;
+        });
+        let from_ver = match result {
+            Ok(version) => version,
+            Err(e) => {
+                self.record_update_error(&format!("回滚未完成：{e}"), matches!(&e, CoreError::RecoveryRequired(_)));
+                return Err(e);
+            }
+        };
         let restart_needed = from_ver != env!("CARGO_PKG_VERSION") || desktop_restored;
         let msg = if restart_needed {
             format!("已恢复版本 {from_ver} 的文件，请重启以切换运行版本。已暂停自动更新。")
