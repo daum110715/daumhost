@@ -33,6 +33,17 @@ try {
   assert.match(recovery, /id="autoupdate"[^>]*disabled=""/);
   assert.doesNotMatch(recovery, /重启应用|下载并安装|重启后切换至/);
 
+  const partial = { phase: 'download', bytes_done: 25, bytes_total: 100, files_done: 1,
+    files_total: 3, attempt: 2, file: 'desktop.exe' };
+  const downloading = render({ state: 'downloading', progress: partial, available: { version: '0.9.1' } });
+  assert.match(downloading, /第 2\/4 步：下载更新文件/);
+  assert.match(downloading, /value="25"/);
+  assert.match(downloading, /正在重连（第 2 次尝试）/);
+  const interrupted = render({ state: 'error', progress: partial });
+  assert.match(interrupted, /已中断 • 上次进度/);
+  assert.match(interrupted, /中断文件：desktop\.exe/);
+  console.log('PASS: active transfer and interrupted transfer render their actual byte percentage and retry state');
+
   const installed = render({
     state: 'installed',
     message: '已写入新版',

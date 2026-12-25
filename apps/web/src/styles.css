@@ -1822,6 +1822,17 @@
         color: var(--ink-3);
         overflow-wrap: anywhere;
       }
+      .update-progress {
+        margin-top: 8px;
+      }
+      .update-progress progress {
+        display: block;
+        width: 100%;
+        max-width: 22rem;
+        height: 8px;
+        margin: 5px 0;
+        accent-color: var(--violet);
+      }
       .row .text small.err {
         color: var(--bad);
       }

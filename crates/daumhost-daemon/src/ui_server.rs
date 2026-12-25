@@ -963,14 +963,16 @@ async fn post_update_apply(State(st): State<UiState>, headers: HeaderMap) -> Res
     if let Err(c) = check_post_guard(&headers, &st.app, true) {
         return c.into_response();
     }
-    match st.app.apply_pending_update(false).await {
-        Ok(outcome) => Json(serde_json::json!({
+    // The desktop can reload while an update runs. A disconnected HTTP client must not cancel it.
+    let app = st.app.clone();
+    match tokio::spawn(async move { app.apply_pending_update(false).await }).await {
+        Ok(Ok(outcome)) => Json(serde_json::json!({
             "ok": !outcome.rolled_back,
             "outcome": outcome,
             "state": st.app.ui_state_json(),
         }))
         .into_response(),
-        Err(e) => {
+        Ok(Err(e)) => {
             let state = st.app.ui_state_json();
             if state["update"]["state"] == "recovery_required" {
                 Json(serde_json::json!({
@@ -983,6 +985,7 @@ async fn post_update_apply(State(st): State<UiState>, headers: HeaderMap) -> Res
                 err_400(e)
             }
         }
+        Err(e) => err_400(format!("更新任务异常结束：{e}")),
     }
 }
 

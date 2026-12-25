@@ -15,6 +15,7 @@ import type { ConfirmState } from '../components/Dialogs';
 import { SETTINGS_PAGES, type PageId } from '../components/Rail';
 import { formatAgo, formatClock, formatDay, formatUptime, isFramed, openLog } from '../host';
 import type { DaemonUiState } from '../types';
+import { UpdateProgressPanel } from '../components/UpdateProgressPanel';
 
 interface SettingsSharedProps {
   state: DaemonUiState;
@@ -1216,7 +1217,7 @@ export function MachineView({
   );
 }
 
-export function AboutView({ state, page, onNavigate, onRefresh }: SettingsSharedProps) {
+export function AboutView({ state, nowMs, page, onNavigate, onRefresh }: SettingsSharedProps) {
   const [busy, setBusy] = useState(false);
   const [restartRequested, setRestartRequested] = useState(false);
   useEffect(() => {
@@ -1242,6 +1243,8 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
     (u.pending_version === undefined && ['installed', 'restart_required'].includes(u.state)));
   const canRollback = Boolean(u.rollback_version && u.state !== 'rolled_back');
   const fromGit = state.version?.kind === 'git';
+  const progress = u.progress ?? null;
+  const downloadInterrupted = u.state === 'error' && progress?.phase === 'download';
   const uText =
     ({
       idle: u.message || '尚未检查更新',
@@ -1331,7 +1334,11 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
 
         <div className="row">
           <div className="text">
-            <b id="u-state" role="status">{restartRequested ? '已请求重启，等待后台重新连接…' : busy && !going ? '正在请求后台…' : uText}</b>
+            <b id="u-state" role="status">
+              {restartRequested ? '已请求重启，等待后台重新连接…' :
+                busy && !going ? '正在请求后台…' :
+                going && progress && u.available ? `正在更新至 ${u.available.version}` : uText}
+            </b>
             <small id="version">
               {`${fromGit ? '当前版本' : '后台版本'} ${state.version.name}`}
               {state.desktopVersion ? `；桌面版本 ${state.desktopVersion}` : ''}
@@ -1339,16 +1346,23 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
               {pendingVersion ? `；重启后切换至 ${pendingVersion}` : ''}
               {state.deviceFingerprint ? `，指纹 ${state.deviceFingerprint.slice(0, 12)}` : ''}
             </small>
+            {progress && (going || downloadInterrupted) && (
+              <UpdateProgressPanel
+                progress={progress}
+                elapsed={u.at == null ? null : Math.max(0, nowMs - u.at)}
+                stopped={downloadInterrupted}
+              />
+            )}
           </div>
           <div className="ctl">
             <button
               type="button"
               id="u-check"
-              className={going ? 'pending' : undefined}
+              className={going && !progress ? 'pending' : undefined}
               disabled={busy || going || restartRequested || canRestart || recoveryRequired}
               onClick={() => void run('/update/check')}
             >
-              立即检查
+              {u.state === 'checking' ? '正在检查…' : '立即检查'}
             </button>
             {u.available && !canRestart && !recoveryRequired && (
               <button
@@ -1357,7 +1371,7 @@ export function AboutView({ state, page, onNavigate, onRefresh }: SettingsShared
                 disabled={busy || going || restartRequested}
                 onClick={() => void run('/update/apply', undefined, true)}
               >
-                下载并安装 {u.available.version}
+                {downloadInterrupted ? '继续下载安装' : '下载并安装'} {u.available.version}
               </button>
             )}
             {canRestart && (

@@ -7,7 +7,7 @@ use daumhost_core::approval::{
 };
 use daumhost_core::config::{AppConfig, ManageMode, WorkspaceEntry};
 use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
-use daumhost_core::update::{apply_github_update, check_github_releases, has_recovery_required, has_rollback_backup, restore_desktop_alias, rollback_last_update, validate_rollback_target, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
+use daumhost_core::update::{apply_github_update, check_github_releases, has_recovery_required, has_rollback_backup, restore_desktop_alias, rollback_last_update, validate_rollback_target, UpdateApplyOutcome, UpdateCandidate, UpdateProgress, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
 use daumhost_core::error::{CoreError, CoreResult};
 use daumhost_core::protocol::{
     BrowseReply, BrowseRequest, ClipSetReply, ClipSetRequest, HelloResponse, JobReply, JobRequest,
@@ -172,6 +172,7 @@ pub struct UpdateRuntimeState {
     pub available: Option<UpdateCandidate>,
     pub rollback_version: Option<String>,
     pub pending_version: Option<String>,
+    pub progress: Option<UpdateProgress>,
 }
 
 pub struct RuntimeState {
@@ -357,6 +358,7 @@ impl DaemonApp {
                     available: None,
                     rollback_version,
                     pending_version: None,
+                    progress: None,
                 },
                 clip_last: None,
                 clip_going: None,
@@ -778,6 +780,7 @@ impl DaemonApp {
             rt.update.state = "checking".into();
             // A candidate from a previous successful check must not survive a failed re-check.
             rt.update.available = None;
+            rt.update.progress = None;
             rt.update.at = Some(now_ms());
             rt.update.message = "正在检查 GitHub Releases 更新...".into();
             (
@@ -871,7 +874,8 @@ impl DaemonApp {
 
         {
             let mut rt = self.runtime.write().unwrap();
-            rt.update.state = "installing".into();
+            rt.update.state = "downloading".into();
+            rt.update.progress = None;
             rt.update.at = Some(now_ms());
             rt.update.message = format!("正在下载并校验版本 {}...", candidate.version);
         }
@@ -906,6 +910,19 @@ impl DaemonApp {
             current_ver,
             &pubkey,
             desktop_exe.as_deref(),
+            |progress| {
+                use daumhost_core::update::UpdatePhase;
+                let state = match progress.phase {
+                    UpdatePhase::Manifest | UpdatePhase::Download => "downloading",
+                    UpdatePhase::Apply | UpdatePhase::Verify | UpdatePhase::Rollback => "installing",
+                };
+                {
+                    let mut rt = self.runtime.write().unwrap();
+                    rt.update.state = state.into();
+                    rt.update.progress = Some(progress);
+                }
+                self.broadcast_state();
+            },
             |dir, manifest| {
                 let target_platform = daumhost_core::update::current_target_platform();
                 let selected = daumhost_core::update::select_manifest_files(manifest, &target_platform);
@@ -967,6 +984,7 @@ impl DaemonApp {
                     rt.update.state = if res.rolled_back { "rolled_back" } else { "installed" }.into();
                     rt.update.at = Some(now_ms());
                     rt.update.message = message.clone();
+                    rt.update.progress = None;
                     rt.update.rollback_version = rb;
                     rt.update.available = None;
                     rt.update.pending_version = (!res.rolled_back).then(|| res.version.clone());

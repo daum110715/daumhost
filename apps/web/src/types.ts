@@ -44,6 +44,16 @@ export interface UpdateCandidate {
   notes: string;
 }
 
+export interface UpdateProgress {
+  phase: 'manifest' | 'download' | 'apply' | 'verify' | 'rollback';
+  bytes_done: number;
+  bytes_total: number;
+  files_done: number;
+  files_total: number;
+  file?: string | null;
+  attempt?: number | null;
+}
+
 export interface UpdateRuntimeState {
   state: string;
   at: number | null;
@@ -51,6 +61,7 @@ export interface UpdateRuntimeState {
   available?: UpdateCandidate | null;
   rollback_version?: string | null;
   pending_version?: string | null;
+  progress?: UpdateProgress | null;
 }
 
 export interface WorkspaceEntry {

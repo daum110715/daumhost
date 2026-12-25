@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +55,9 @@ fs.mkdirSync(assetsDir, { recursive: true });
 fs.mkdirSync(corruptAssetsDir, { recursive: true });
 fs.mkdirSync(installDir, { recursive: true });
 fs.mkdirSync(dataDir, { recursive: true });
+fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({
+  autoUpdate: false, autostart: false, shortcut: false, rest: false,
+}));
 
 // Read current version from binary so our test release is strictly newer than the running binary
 const curVerOut = spawnSync(daemonBin, ['--version'], { encoding: 'utf8' });
@@ -84,8 +88,12 @@ if (!privPem) {
 
 const targetRelName = isWin ? 'daumhostd.exe' : 'daumhostd';
 const otherRelName = isWin ? 'daumhostd' : 'daumhostd.exe';
-const originalMarker = Buffer.from('OLD-DAUMHOSTD-BACKUP-CHECK');
-fs.writeFileSync(path.join(installDir, targetRelName), originalMarker);
+// Exercise replacement of a *running* PE/ELF inside the disposable installation.
+const installedBin = path.join(installDir, targetRelName);
+const originalBytes = fs.readFileSync(daemonBin);
+fs.copyFileSync(daemonBin, installedBin);
+const originalFileId = fs.statSync(installedBin, { bigint: true }).ino;
+const assetDaemon = cliArgs['asset-daemon'] ? path.resolve(cliArgs['asset-daemon']) : daemonBin;
 
 const servedWeb = path.join(installDir, 'web');
 fs.cpSync(webDist, servedWeb, { recursive: true });
@@ -104,7 +112,7 @@ const curAssetName = isWin ? 'daumhostd-windows-x86_64.exe' : 'daumhostd-linux-x
 const otherAssetName = isWin ? 'daumhostd-linux-x86_64' : 'daumhostd-windows-x86_64.exe';
 
 // 1. Valid multi-platform release
-fs.copyFileSync(daemonBin, path.join(assetsDir, curAssetName));
+fs.copyFileSync(assetDaemon, path.join(assetsDir, curAssetName));
 fs.writeFileSync(path.join(assetsDir, otherAssetName), Buffer.from('OTHER-PLATFORM-PLACEHOLDER'));
 const releaseJsonPath = path.join(assetsDir, 'release.json');
 const checksumsPath = path.join(assetsDir, 'SHA256SUMS.txt');
@@ -180,6 +188,11 @@ if (buildCorrupt.status !== 0) throw new Error(`corrupt manifest build failed: $
 const corruptReleaseJsonText = fs.readFileSync(corruptJsonPath, 'utf8');
 
 let serveMode = 'valid'; // 'valid' | 'tampered' | 'corrupt'
+const cssAsset = `web__assets__${updateCss}`;
+const cssPrefix = 12;
+let interruptedCss = false;
+const seenRanges = [];
+
 let mockBase = '';
 const server = http.createServer((req, res) => {
   if (req.url?.startsWith('/repos/daum110715/daumhost/releases')) {
@@ -225,7 +238,29 @@ const server = http.createServer((req, res) => {
     res.end(otherAssetBytes);
     return;
   }
-  const webAsset = webAssets.get(req.url?.replace(/^\/dl\//, ''));
+  const releaseAsset = req.url?.replace(/^\/dl\//, '');
+  const webAsset = webAssets.get(releaseAsset);
+  if (serveMode === 'valid' && releaseAsset === cssAsset) {
+    const payload = Buffer.from(cssText);
+    seenRanges.push(req.headers.range ?? null);
+    if (!interruptedCss) {
+      interruptedCss = true;
+      res.writeHead(200, { 'content-length': payload.length });
+      res.write(payload.subarray(0, cssPrefix));
+      setTimeout(() => res.destroy(), 350);
+      return;
+    }
+    if (req.headers.range !== `bytes=${cssPrefix}-`) {
+      res.writeHead(400).end('Expected the existing CSS prefix to be resumed');
+      return;
+    }
+    res.writeHead(206, {
+      'content-range': `bytes ${cssPrefix}-${payload.length - 1}/${payload.length}`,
+      'content-length': payload.length - cssPrefix,
+    });
+    res.end(payload.subarray(cssPrefix));
+    return;
+  }
   if (webAsset !== undefined) {
     res.writeHead(200, { 'content-type': 'application/octet-stream' });
     res.end(webAsset);
@@ -238,8 +273,15 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 mockBase = `http://127.0.0.1:${server.address().port}`;
 
-const workerPort = 17910;
-const uiPort = 17911;
+// Never drive an existing developer's daemon on a fixed port.
+const listeners = [net.createServer(), net.createServer()];
+const [workerPort, uiPort] = await Promise.all(listeners.map((s) =>
+  new Promise((resolve, reject) => {
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => resolve(s.address().port));
+  })
+));
+await Promise.all(listeners.map((s) => new Promise((resolve) => s.close(resolve))));
 
 async function waitForHttp(url, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
@@ -266,6 +308,12 @@ async function postJson(url, body, headers = {}) {
 function startDaemon(extraEnv = {}) {
   const env = {
     ...process.env,
+    APPDATA: path.join(tmpRoot, 'profile-roaming'),
+    LOCALAPPDATA: path.join(tmpRoot, 'profile-local'),
+    HOME: path.join(tmpRoot, 'profile-home'),
+    DAUMHOST_DESKTOP_EXE: '',
+    NO_PROXY: 'localhost,127.0.0.1,::1',
+    no_proxy: 'localhost,127.0.0.1,::1',
     DAUMHOST_UPDATE_API_BASE: mockBase,
     DAUMHOST_UPDATE_INSTALL_DIR: installDir,
     DAUMHOST_UPDATE_PLATFORM: curPlatform,
@@ -275,7 +323,7 @@ function startDaemon(extraEnv = {}) {
     env.DAUMHOST_UPDATE_PUBKEY = pubPem;
   }
   return spawn(
-    daemonBin,
+    installedBin,
     ['--port', String(workerPort), '--ui-port', String(uiPort), '--data-dir', dataDir, '--web-dist', servedWeb],
     { env, stdio: ['ignore', 'pipe', 'pipe'] }
   );
@@ -300,15 +348,36 @@ try {
     throw new Error(`Expected ${nextValidVer} available, got: ${JSON.stringify(check1)}`);
   }
 
-  const apply1 = await postJson(`http://127.0.0.1:${uiPort}/update/apply`, undefined, {
-    'x-daumhost': '1',
-    'x-shell-local': token,
-  });
+  const updates = [];
+  const updateUrl = `http://127.0.0.1:${uiPort}`;
+  const timer = setInterval(async () => {
+    try {
+      const current = await (await fetch(`${updateUrl}/state`)).json();
+      if (current.update?.progress) updates.push(current.update.progress);
+    } catch {}
+  }, 40);
+  let apply1;
+  try {
+    apply1 = await postJson(`${updateUrl}/update/apply`, undefined, {
+      'x-daumhost': '1',
+      'x-shell-local': token,
+    });
+  } finally {
+    clearInterval(timer);
+  }
+  if (seenRanges.length !== 2 || seenRanges[0] !== null || seenRanges[1] !== `bytes=${cssPrefix}-` ||
+      !updates.some((p) => p.file === updateCss && p.phase === 'download' && p.bytes_done > 0 &&
+        p.bytes_done < p.bytes_total && p.files_done < p.files_total && p.attempt === 2)) {
+    throw new Error('Expected HTTP resume and live byte/file/retry progress after interrupted CSS download');
+  }
+  console.log('[e2e_release_verify] Download resumed at the exact byte offset and exposed progress over /state.');
   if (!apply1.ok || apply1.json?.outcome?.rolled_back) {
     throw new Error(`Expected real update apply to succeed, got: ${JSON.stringify(apply1)}`);
   }
 
-  const installedBin = path.join(installDir, targetRelName);
+  if (fs.statSync(installedBin, { bigint: true }).ino === originalFileId) {
+    throw new Error('The running executable was not replaced by the newly staged file');
+  }
   const verCheck = spawnSync(installedBin, ['--version'], { encoding: 'utf8' });
   if (verCheck.status !== 0) {
     throw new Error(`Installed binary failed --version: ${verCheck.stderr}`);
@@ -349,7 +418,7 @@ try {
     'x-daumhost': '1',
     'x-shell-local': token,
   });
-  if (!rb.ok || !fs.readFileSync(installedBin).equals(originalMarker)) {
+  if (!rb.ok || !fs.readFileSync(installedBin).equals(originalBytes)) {
     throw new Error(`Rollback failed to restore original file: ${JSON.stringify(rb)}`);
   }
   const repeat = await postJson(`http://127.0.0.1:${uiPort}/update/rollback`, undefined, {
@@ -371,7 +440,7 @@ try {
     'x-daumhost': '1',
     'x-shell-local': token,
   });
-  if (applyTampered.ok || !fs.readFileSync(installedBin).equals(originalMarker)) {
+  if (applyTampered.ok || !fs.readFileSync(installedBin).equals(originalBytes)) {
     throw new Error(`Tampered signature should have been rejected: ${JSON.stringify(applyTampered)}`);
   }
   console.log('[e2e_release_verify] 4. Verified tampered Ed25519 signature is rejected without modifying install_dir.');
@@ -383,16 +452,16 @@ try {
     'x-daumhost': '1',
     'x-shell-local': token,
   });
-  if (!applyCorrupt.json?.outcome?.rolled_back || !fs.readFileSync(installedBin).equals(originalMarker)) {
+  if (!applyCorrupt.json?.outcome?.rolled_back || !fs.readFileSync(installedBin).equals(originalBytes)) {
     throw new Error(`Expected real corrupt binary to trigger automatic rollback: ${JSON.stringify(applyCorrupt)}`);
   }
   console.log('[e2e_release_verify] 5. Verified real corrupt native binary fails --version self-check and automatically rolls back.');
   console.log('[e2e_release_verify] ALL RELEASE VERIFICATION CHECKS PASSED.');
 } finally {
-  if (proc) {
-    try {
-      proc.kill();
-    } catch {}
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    const closed = new Promise((resolve) => proc.once('close', resolve));
+    proc.kill();
+    await closed;
   }
   server.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

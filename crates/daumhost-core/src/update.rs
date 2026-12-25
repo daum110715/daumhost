@@ -10,6 +10,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+mod download;
+pub use download::{UpdatePhase, UpdateProgress, DOWNLOAD_ATTEMPTS};
+
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_REPO: &str = "daum110715/daumhost";
 pub const RELEASE_FILE: &str = "release.json";
@@ -459,7 +462,7 @@ pub async fn check_github_releases(
 
 /// Download signed manifest & assets, verify Ed25519 signature + SHA-256, atomically apply with
 /// backup, run `self_check`, and automatically roll back on any install or verification failure.
-pub async fn apply_github_update<F>(
+pub async fn apply_github_update<F, P>(
     client: &reqwest::Client,
     candidate: &UpdateCandidate,
     install_dir: &Path,
@@ -467,10 +470,12 @@ pub async fn apply_github_update<F>(
     current_version: &str,
     pubkey_pem: &str,
     desktop_exe: Option<&Path>,
+    mut progress: P,
     self_check: F,
 ) -> CoreResult<UpdateApplyOutcome>
 where
     F: FnOnce(&Path, &ReleaseManifest) -> CoreResult<()>,
+    P: FnMut(UpdateProgress) + Send,
 {
     if has_recovery_required(data_dir) {
         return Err(CoreError::InvalidInput("上次更新尚未完成恢复，请先回滚".into()));
@@ -479,23 +484,8 @@ where
     // sharing the data directory must not redirect a later rollback.
     let install_root = canonical_install_root(install_dir)?;
     let install_dir = install_root.as_path();
-    // 1. Download and verify Ed25519-signed release manifest
-    let manifest_resp = client
-        .get(&candidate.manifest_url)
-        .header("User-Agent", format!("daumhost/{current_version}"))
-        .send()
-        .await
-        .map_err(|e| CoreError::Internal(format!("failed to download release manifest: {e}")))?;
-    if !manifest_resp.status().is_success() {
-        return Err(CoreError::Internal(format!(
-            "manifest download failed: HTTP {}",
-            manifest_resp.status().as_u16()
-        )));
-    }
-    let manifest_text = manifest_resp
-        .text()
-        .await
-        .map_err(|e| CoreError::Internal(format!("failed reading manifest body: {e}")))?;
+    let agent = format!("daumhost/{current_version}");
+    let manifest_text = download::manifest(client, &candidate.manifest_url, &agent, &mut progress).await?;
     let manifest = open_release(&manifest_text, pubkey_pem)?;
     if manifest.version.trim_start_matches('v') != candidate.version.trim_start_matches('v') {
         return Err(CoreError::Denied(format!(
@@ -504,7 +494,7 @@ where
         )));
     }
 
-    // 2. Filter manifest entries for current platform, download to staging, and verify exact size & SHA-256
+    // Only a verified, matching manifest can choose the files, sizes and cache identity.
     let target_platform = current_target_platform();
     let target_files = select_manifest_files(&manifest, &target_platform);
     if target_files.is_empty() {
@@ -527,62 +517,29 @@ where
         None
     };
 
-    let staging_dir = data_dir
-        .join("update-staging")
-        .join(manifest.version.replace('/', "_"));
-    let _ = fs::remove_dir_all(&staging_dir);
+    let mut snapshot = UpdateProgress::new(UpdatePhase::Download);
+    snapshot.files_total = target_files.len();
+    snapshot.bytes_total = target_files.iter().try_fold(0_u64, |n, (_, file)| n.checked_add(file.size))
+        .ok_or_else(|| CoreError::Denied("更新清单的总字节数无效".into()))?;
+    let cache_key = sha256_hex(manifest_text.as_bytes());
+    let cache = download::prepare_cache(&data_dir.join("update-downloads"), &cache_key)?;
+    let transfer = download::Transfer { client, agent: &agent, cache: &cache };
+    let staging_dir = download::prepare_cache(&data_dir.join("update-staging"), &cache_key)?;
+    fs::remove_dir_all(&staging_dir)?;
     fs::create_dir_all(&staging_dir)?;
 
     for (rel_path, entry) in &target_files {
         let asset_name = entry.asset.as_deref().unwrap_or(rel_path.as_str());
-        let download_url = candidate
-            .assets
-            .get(asset_name)
-            .or_else(|| candidate.assets.get(*rel_path))
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("release asset missing for {rel_path} ({asset_name})"))
-            })?;
-        let resp = client
-            .get(download_url)
-            .header("User-Agent", format!("daumhost/{current_version}"))
-            .send()
-            .await
-            .map_err(|e| CoreError::Internal(format!("failed downloading {asset_name}: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(CoreError::Internal(format!(
-                "download {asset_name} failed: HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CoreError::Internal(format!("failed reading {asset_name}: {e}")))?;
-        if bytes.len() as u64 != entry.size {
-            return Err(CoreError::Denied(format!(
-                "size mismatch for {rel_path}: expected {}, got {}",
-                entry.size,
-                bytes.len()
-            )));
-        }
-        let got_hash = sha256_hex(&bytes);
-        if got_hash != entry.sha256 {
-            return Err(CoreError::Denied(format!(
-                "SHA-256 mismatch for {rel_path}: expected {}, got {got_hash}",
-                entry.sha256
-            )));
-        }
-        let staged_path = staging_dir.join(rel_path);
-        if let Some(parent) = staged_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&staged_path, &bytes)?;
-        #[cfg(unix)]
-        if entry.executable {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755));
-        }
+        let url = candidate.assets.get(asset_name).or_else(|| candidate.assets.get(*rel_path))
+            .ok_or_else(|| CoreError::NotFound(format!(
+                "release asset missing for {rel_path} ({asset_name})"
+            )))?;
+        snapshot.file = Some(rel_path.rsplit('/').next().unwrap_or(rel_path).to_string());
+        transfer.download(url, entry, &staging_dir.join(rel_path), &mut snapshot, &mut progress).await?;
     }
+    snapshot.file = None;
+    snapshot.phase = UpdatePhase::Apply;
+    progress(snapshot.clone());
 
     // 3. Backup existing target files (and obsolete files from prior manifest) before modifying install_dir
     let prev_manifest = fs::read_to_string(install_dir.join(RELEASE_FILE))
@@ -681,6 +638,8 @@ where
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
             }
         }
+        snapshot.phase = UpdatePhase::Verify;
+        progress(snapshot.clone());
         self_check(install_dir, &manifest)?;
         replace_file_atomic(&staged_release, &release_dst)?;
         for rel_path in &obsolete_files {
@@ -699,13 +658,18 @@ where
     let _ = fs::remove_dir_all(&staging_dir);
 
     match apply_result {
-        Ok(()) => Ok(UpdateApplyOutcome {
-            version: manifest.version.clone(),
-            rolled_back: false,
-            files_updated: target_files.iter().map(|(p, _)| (*p).clone()).collect(),
-            message: format!("已更新至版本 {}", manifest.version),
-        }),
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&cache);
+            Ok(UpdateApplyOutcome {
+                version: manifest.version.clone(),
+                rolled_back: false,
+                files_updated: target_files.iter().map(|(p, _)| (*p).clone()).collect(),
+                message: format!("已更新至版本 {}", manifest.version),
+            })
+        }
         Err(err) => {
+            snapshot.phase = UpdatePhase::Rollback;
+            progress(snapshot);
             if let Err(restore_err) = finish_rollback(install_dir, data_dir, record, |receipt| {
                 if let Some(alias) = desktop_alias.as_deref() {
                     restore_desktop_alias(Path::new(&receipt.backup_dir), alias)?;
@@ -1248,6 +1212,7 @@ mod tests {
             "0.9.0",
             &pub_pem,
             None,
+            |_| {},
             |_dir, _m| Err(CoreError::Internal("simulated startup crash".into())),
         )
         .await
@@ -1271,7 +1236,7 @@ mod tests {
 
         let alias_failed = apply_github_update(
             &client, &cand, &install_dir, &data_dir, "0.9.0", &pub_pem,
-            Some(&alias), |_, _| Ok(()),
+            Some(&alias), |_| {}, |_, _| Ok(()),
         ).await.unwrap();
         assert!(alias_failed.rolled_back);
         assert_eq!(alias_failed.version, "0.9.0");
@@ -1292,6 +1257,7 @@ mod tests {
             "0.9.0",
             &pub_pem,
             Some(&alias),
+            |_| {},
             |dir, _m| {
                 assert_eq!(fs::read(dir.join("daumhostd.bin")).unwrap(), new_payload);
                 Ok(())
@@ -1361,7 +1327,7 @@ mod tests {
         assert_eq!(has_rollback_backup(&data_dir).as_deref(), Some("0.9.0"));
         let blocked_update = apply_github_update(
             &client, &cand, &install_dir, &data_dir, "0.9.0", &pub_pem,
-            Some(&alias), |_, _| Ok(()),
+            Some(&alias), |_| {}, |_, _| Ok(()),
         ).await;
         assert!(blocked_update.is_err());
         fs::remove_dir(&blocked).unwrap();
