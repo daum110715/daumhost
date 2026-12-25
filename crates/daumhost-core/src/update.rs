@@ -503,6 +503,11 @@ where
         )));
     }
 
+    let daemon_rel = if cfg!(windows) { "daumhostd.exe" } else { "daumhostd" };
+    if !target_files.iter().any(|(rel, entry)| rel.as_str() == daemon_rel && entry.executable) {
+        return Err(CoreError::Denied(format!("签名发布清单缺少当前平台的后台可执行文件：{daemon_rel}")));
+    }
+
     let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
     let desktop_install = install_dir.join(desktop_rel);
     // A launched desktop is part of the same transaction, not an optional best-effort copy.
@@ -1081,15 +1086,16 @@ mod tests {
             .unwrap();
 
         let new_payload = b"daumhost-binary-v0.9.2-preview".to_vec();
+        let daemon_rel = if cfg!(windows) { "daumhostd.exe" } else { "daumhostd" };
         let mut files = BTreeMap::new();
         files.insert(
-            "daumhostd.bin".into(),
+            daemon_rel.into(),
             ReleaseFileEntry {
                 sha256: sha256_hex(&new_payload),
                 size: new_payload.len() as u64,
                 asset: Some("daumhostd-linux.bin".into()),
                 platform: None,
-                executable: false,
+                executable: true,
             },
         );
         let desktop_rel = if cfg!(windows) { "daumhost-desktop.exe" } else { "daumhost-desktop" };
@@ -1201,7 +1207,7 @@ mod tests {
         let data_dir = tmp.path().join("data");
         fs::create_dir_all(&install_dir).unwrap();
         fs::create_dir_all(&data_dir).unwrap();
-        fs::write(install_dir.join("daumhostd.bin"), b"old-v0.9.0").unwrap();
+        fs::write(install_dir.join(daemon_rel), b"old-v0.9.0").unwrap();
 
         // 1. Failing self-check must automatically roll back to old-v0.9.0
         let rollback_out = apply_github_update(
@@ -1219,7 +1225,7 @@ mod tests {
         .unwrap();
         assert!(rollback_out.rolled_back);
         assert_eq!(
-            fs::read(install_dir.join("daumhostd.bin")).unwrap(),
+            fs::read(install_dir.join(daemon_rel)).unwrap(),
             b"old-v0.9.0"
         );
 
@@ -1241,7 +1247,7 @@ mod tests {
         assert!(alias_failed.rolled_back);
         assert_eq!(alias_failed.version, "0.9.0");
         assert!(alias_failed.message.contains("桌面客户端原地更新失败"));
-        assert_eq!(fs::read(install_dir.join("daumhostd.bin")).unwrap(), b"old-v0.9.0");
+        assert_eq!(fs::read(install_dir.join(daemon_rel)).unwrap(), b"old-v0.9.0");
         assert!(!install_dir.join(RELEASE_FILE).exists());
         assert_eq!(fs::read(&alias).unwrap(), b"old-desktop");
         assert!(!has_recovery_required(&data_dir));
@@ -1259,7 +1265,7 @@ mod tests {
             Some(&alias),
             |_| {},
             |dir, _m| {
-                assert_eq!(fs::read(dir.join("daumhostd.bin")).unwrap(), new_payload);
+                assert_eq!(fs::read(dir.join(daemon_rel)).unwrap(), new_payload);
                 Ok(())
             },
         )
@@ -1268,7 +1274,7 @@ mod tests {
         assert!(!ok_out.rolled_back);
         assert_eq!(ok_out.version, "0.9.2-rc.1");
         assert_eq!(
-            fs::read(install_dir.join("daumhostd.bin")).unwrap(),
+            fs::read(install_dir.join(daemon_rel)).unwrap(),
             new_payload
         );
 
@@ -1283,7 +1289,7 @@ mod tests {
         fs::create_dir(&other_install).unwrap();
         let other_alias = other_install.join("other-desktop");
         fs::write(&other_alias, b"other-alias").unwrap();
-        fs::write(other_install.join("daumhostd.bin"), b"other-backend").unwrap();
+        fs::write(other_install.join(daemon_rel), b"other-backend").unwrap();
         fs::write(other_install.join(desktop_rel), b"other-desktop").unwrap();
         fs::write(other_install.join(RELEASE_FILE), b"other-manifest").unwrap();
         for (root, desktop) in [
@@ -1296,10 +1302,10 @@ mod tests {
                 panic!("restore callback must not run for a different installation")
             }).is_err());
             assert_eq!(fs::read(&receipt_path).unwrap(), receipt_snapshot);
-            assert_eq!(fs::read(install_dir.join("daumhostd.bin")).unwrap(), new_payload);
+            assert_eq!(fs::read(install_dir.join(daemon_rel)).unwrap(), new_payload);
             assert_eq!(fs::read(&alias).unwrap(), new_payload);
             assert_eq!(fs::read(&other_alias).unwrap(), b"other-alias");
-            assert_eq!(fs::read(other_install.join("daumhostd.bin")).unwrap(), b"other-backend");
+            assert_eq!(fs::read(other_install.join(daemon_rel)).unwrap(), b"other-backend");
             assert_eq!(fs::read(other_install.join(desktop_rel)).unwrap(), b"other-desktop");
             assert_eq!(fs::read(other_install.join(RELEASE_FILE)).unwrap(), b"other-manifest");
         }
@@ -1312,7 +1318,7 @@ mod tests {
             panic!("legacy unbound receipt must not restore any file")
         }).unwrap_err().to_string().contains("历史回滚备份"));
         assert_eq!(fs::read(&receipt_path).unwrap(), legacy_bytes);
-        assert_eq!(fs::read(install_dir.join("daumhostd.bin")).unwrap(), new_payload);
+        assert_eq!(fs::read(install_dir.join(daemon_rel)).unwrap(), new_payload);
         assert_eq!(fs::read(&alias).unwrap(), new_payload);
         fs::write(&receipt_path, &receipt_snapshot).unwrap();
 
@@ -1341,7 +1347,7 @@ mod tests {
         assert!(has_rollback_backup(&data_dir).is_none());
         assert!(rollback_last_update(&install_dir, &data_dir, Some(&alias), |_| Ok(())).is_err());
         assert_eq!(
-            fs::read(install_dir.join("daumhostd.bin")).unwrap(),
+            fs::read(install_dir.join(daemon_rel)).unwrap(),
             b"old-v0.9.0"
         );
     }

@@ -40,7 +40,8 @@ function parseArgs(argv) {
 }
 
 const cliArgs = parseArgs(process.argv.slice(2));
-const daemonBin = path.resolve(cliArgs.daemon || path.join(rootDir, 'target', 'release', `daumhostd${ext}`));
+const assetDaemon = path.resolve(cliArgs['asset-daemon'] || cliArgs.daemon || path.join(rootDir, 'target', 'release', `daumhostd${ext}`));
+const daemonBin = cliArgs['fixture-daemon'] ? path.resolve(cliArgs['fixture-daemon']) : path.join(rootDir, 'target', 'update-test-fixture', `daumhostd${ext}`);
 const webDist = path.resolve(cliArgs['web-dist'] || path.join(rootDir, 'apps', 'web', 'dist'));
 if (!fs.existsSync(daemonBin)) {
   throw new Error(`daumhostd binary not found: ${daemonBin}`);
@@ -65,9 +66,16 @@ if (curVerOut.status !== 0) throw new Error(`Failed running ${daemonBin} --versi
 const curVerMatch = (curVerOut.stdout || '').match(/(\d+)\.(\d+)\.(\d+)/);
 if (!curVerMatch) throw new Error(`Unexpected --version output: ${curVerOut.stdout}`);
 const [maj, min, pat] = curVerMatch.slice(1).map(Number);
-const nextValidVer = `${maj}.${min}.${pat + 1}`;
-const tamperedVer = `${maj}.${min}.${pat + 2}`;
-const corruptVer = `${maj}.${min}.${pat + 3}`;
+const assetVerOut = spawnSync(assetDaemon, ['--version'], { encoding: 'utf8' });
+const nextValidVer = assetVerOut.stdout?.trim().match(/^daumhostd (\d+\.\d+\.\d+(?:-[\w.-]+)?)$/)?.[1];
+if (assetVerOut.status !== 0 || !nextValidVer || nextValidVer === curVerOut.stdout.trim().split(' ').at(-1)) {
+  throw new Error('The update fixture and target must report distinct real versions');
+}
+const [targetMaj, targetMin, targetPatch] = nextValidVer.split('-')[0].split('.').map(Number);
+const tamperedVer = `${targetMaj}.${targetMin}.${targetPatch + 1}`;
+const corruptVer = `${targetMaj}.${targetMin}.${targetPatch + 2}`;
+const mismatchVer = `${targetMaj}.${targetMin}.${targetPatch + 3}`;
+const missingVer = `${targetMaj}.${targetMin}.${targetPatch + 4}`;
 
 let privPem = process.env.DAUMHOST_RELEASE_PRIVATE_KEY || '';
 let pubPem = process.env.DAUMHOST_RELEASE_PUBLIC_KEY || '';
@@ -93,7 +101,7 @@ const installedBin = path.join(installDir, targetRelName);
 const originalBytes = fs.readFileSync(daemonBin);
 fs.copyFileSync(daemonBin, installedBin);
 const originalFileId = fs.statSync(installedBin, { bigint: true }).ino;
-const assetDaemon = cliArgs['asset-daemon'] ? path.resolve(cliArgs['asset-daemon']) : daemonBin;
+
 
 const servedWeb = path.join(installDir, 'web');
 fs.cpSync(webDist, servedWeb, { recursive: true });
@@ -125,7 +133,7 @@ const buildRes = spawnSync(
     '--version',
     nextValidVer,
     '--channel',
-    'stable',
+    nextValidVer.includes('-') ? 'preview' : 'stable',
     '--assets-dir',
     assetsDir,
     '--out',
@@ -187,7 +195,23 @@ const buildCorrupt = spawnSync(
 if (buildCorrupt.status !== 0) throw new Error(`corrupt manifest build failed: ${buildCorrupt.stderr}`);
 const corruptReleaseJsonText = fs.readFileSync(corruptJsonPath, 'utf8');
 
-let serveMode = 'valid'; // 'valid' | 'tampered' | 'corrupt'
+function resign(version, omitDaemon = false) {
+  const manifest = JSON.parse(JSON.parse(releaseJsonText).manifest);
+  manifest.version = version;
+  if (omitDaemon) delete manifest.files[targetRelName];
+  const body = JSON.stringify(manifest);
+  return JSON.stringify({ manifest: body, signature: crypto.sign(null, Buffer.from(body), privPem).toString('base64') });
+}
+const mismatchRelease = resign(mismatchVer);
+const missingRelease = resign(missingVer, true);
+const releases = {
+  valid: [nextValidVer, releaseJsonText],
+  tampered: [tamperedVer, tamperedReleaseJsonText],
+  corrupt: [corruptVer, corruptReleaseJsonText],
+  mismatch: [mismatchVer, mismatchRelease],
+  missing: [missingVer, missingRelease],
+};
+let serveMode = 'valid';
 const cssAsset = `web__assets__${updateCss}`;
 const cssPrefix = 12;
 let interruptedCss = false;
@@ -196,8 +220,8 @@ const seenRanges = [];
 let mockBase = '';
 const server = http.createServer((req, res) => {
   if (req.url?.startsWith('/repos/daum110715/daumhost/releases')) {
-    const tag = serveMode === 'tampered' ? `v${tamperedVer}` : serveMode === 'corrupt' ? `v${corruptVer}` : `v${nextValidVer}`;
-    const relJson = serveMode === 'tampered' ? tamperedReleaseJsonText : serveMode === 'corrupt' ? corruptReleaseJsonText : releaseJsonText;
+    const [version, relJson] = releases[serveMode];
+    const tag = `v${version}`;
     const binSize = serveMode === 'corrupt' ? corruptPayload.length : curAssetBytes.length;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
@@ -207,7 +231,7 @@ const server = http.createServer((req, res) => {
           name: `Release ${tag}`,
           body: 'Automated release verification',
           draft: false,
-          prerelease: false,
+          prerelease: version.includes('-'),
           published_at: new Date().toISOString(),
           html_url: `${mockBase}/releases/${tag}`,
           assets: [
@@ -225,7 +249,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/dl/release.json') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(serveMode === 'tampered' ? tamperedReleaseJsonText : serveMode === 'corrupt' ? corruptReleaseJsonText : releaseJsonText);
+    res.end(releases[serveMode][1]);
     return;
   }
   if (req.url === `/dl/${curAssetName}`) {
@@ -343,6 +367,9 @@ try {
   await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
   let token = await getToken();
 
+  if (nextValidVer.includes('-')) {
+    await postJson(`http://127.0.0.1:${uiPort}/update/channel`, { channel: 'preview' }, { 'x-daumhost': '1' });
+  }
   const check1 = await postJson(`http://127.0.0.1:${uiPort}/update/check`, undefined, { 'x-daumhost': '1' });
   if (!check1.ok || check1.json?.update?.available?.version !== nextValidVer) {
     throw new Error(`Expected ${nextValidVer} available, got: ${JSON.stringify(check1)}`);
@@ -379,7 +406,7 @@ try {
     throw new Error('The running executable was not replaced by the newly staged file');
   }
   const verCheck = spawnSync(installedBin, ['--version'], { encoding: 'utf8' });
-  if (verCheck.status !== 0) {
+  if (verCheck.status !== 0 || verCheck.stdout.trim() !== `daumhostd ${nextValidVer}`) {
     throw new Error(`Installed binary failed --version: ${verCheck.stderr}`);
   }
   if (fs.existsSync(path.join(installDir, otherRelName))) {
@@ -414,6 +441,8 @@ try {
   await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
   token = await getToken();
 
+  const restarted = await (await fetch(`http://127.0.0.1:${uiPort}/state`)).json();
+  if (restarted.version.name !== nextValidVer) throw new Error('Restarted daemon is not the signed new version');
   const rb = await postJson(`http://127.0.0.1:${uiPort}/update/rollback`, undefined, {
     'x-daumhost': '1',
     'x-shell-local': token,
@@ -432,6 +461,17 @@ try {
     throw new Error('Rollback did not restore the original Web/manifest state or still allows repetition');
   }
   console.log('[e2e_release_verify] 3. Verified manual rollback restores prior version.');
+
+  // Resume the rolled-back binary before testing further releases; its real version
+  // must agree with the rollback receipt, rather than the still-running newer image.
+  const afterRollbackExit = new Promise(resolve => proc.once('exit', resolve));
+  proc.kill();
+  await afterRollbackExit;
+  proc = startDaemon();
+  await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
+  token = await getToken();
+  const restored = await (await fetch(`http://127.0.0.1:${uiPort}/state`)).json();
+  if (restored.version.name !== curVerOut.stdout.trim().split(' ').at(-1)) throw new Error('Rollback version mismatch');
 
   // 4. Verify tampered signature is strictly rejected (install_dir untouched)
   serveMode = 'tampered';
@@ -456,6 +496,21 @@ try {
     throw new Error(`Expected real corrupt binary to trigger automatic rollback: ${JSON.stringify(applyCorrupt)}`);
   }
   console.log('[e2e_release_verify] 5. Verified real corrupt native binary fails --version self-check and automatically rolls back.');
+  for (const mode of ['mismatch', 'missing']) {
+    serveMode = mode;
+    const base = `http://127.0.0.1:${uiPort}`;
+    const checked = await postJson(base + '/update/check', undefined, { 'x-daumhost': '1' });
+    if (!checked.ok || checked.json.update.available.version !== releases[mode][0]) throw new Error('candidate missing');
+    const applied = await postJson(base + '/update/apply', undefined, { 'x-daumhost': '1', 'x-shell-local': token });
+    if (mode === 'mismatch' ? !applied.json?.outcome?.rolled_back : applied.ok) {
+      throw new Error(`Expected ${mode} release to fail: ${JSON.stringify(applied)}`);
+    }
+    const state = await (await fetch(base + '/state')).json();
+    if (state.update.pending_version != null || !fs.readFileSync(installedBin).equals(originalBytes)) {
+      throw new Error(`Failed ${mode} release changed installed version or requested restart`);
+    }
+    console.log(`[e2e_release_verify] Verified signed ${mode} release rejected and previous version preserved.`);
+  }
   console.log('[e2e_release_verify] ALL RELEASE VERIFICATION CHECKS PASSED.');
 } finally {
   if (proc && proc.exitCode === null && proc.signalCode === null) {

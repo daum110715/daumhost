@@ -188,20 +188,27 @@ try {
     sha256: crypto.createHash('sha256').update(payload).digest('hex'),
     size: payload.length, asset: 'fixture.bin', executable: false,
   };
-  const manifest = JSON.stringify({ name: 'daumhost', version: stable, channel: 'stable',
-    files: { 'fixture-only.txt': payloadInfo, [desktopRel]: payloadInfo },
+  const prevDaemon = path.resolve(process.argv[3] || `target/update-test-fixture/daumhostd${ext}`);
+  const nativePayload = fs.readFileSync(daemonBin);
+  const nativeInfo = {
+    sha256: crypto.createHash('sha256').update(nativePayload).digest('hex'),
+    size: nativePayload.length, asset: 'fixture-daemon', executable: true,
+  };
+  const manifest = JSON.stringify({ name: 'daumhost', version: runningVersion, channel: 'stable',
+    files: { 'fixture-only.txt': payloadInfo, [desktopRel]: payloadInfo, [`daumhostd${ext}`]: nativeInfo },
   });
   const envelope = JSON.stringify({ manifest,
     signature: crypto.sign(null, Buffer.from(manifest), keys.privateKey).toString('base64'),
   });
   signedFixture = {
-    release: { tag_name: `v${stable}`, assets: [
+    release: { tag_name: `v${runningVersion}`, assets: [
       { name: 'release.json', browser_download_url: apiBase + '/fixture/release.json' },
       { name: 'fixture.bin', browser_download_url: apiBase + '/fixture/fixture.bin' },
+      { name: 'fixture-daemon', browser_download_url: apiBase + '/fixture/fixture-daemon' },
     ] },
-    assets: new Map([['/fixture/release.json', envelope], ['/fixture/fixture.bin', payload]]),
+    assets: new Map([['/fixture/release.json', envelope], ['/fixture/fixture.bin', payload], ['/fixture/fixture-daemon', nativePayload]]),
   };
-  daemon = spawn(daemonBin, [
+  daemon = spawn(prevDaemon, [
     '--port', String(workerPort), '--ui-port', String(uiPort),
     '--data-dir', aliasData, '--web-dist', path.resolve('apps/web/dist'),
   ], {
@@ -220,19 +227,20 @@ try {
       await sleep(100);
     }
   }
-  assert.equal((await post('/update/check')).json.update.available.version, stable);
+  assert.equal((await post('/update/check')).json.update.available.version, runningVersion);
   const fixtureIndex = await (await fetch(base + '/')).text();
   const fixtureToken = fixtureIndex.match(/__DAUMHOST_LOCAL_TOKEN__=(".*?")/);
   assert.ok(fixtureToken);
   const applyFixture = await fetch(base + '/update/apply', {
     method: 'POST',
     headers: { 'x-daumhost': '1', 'x-shell-local': JSON.parse(fixtureToken[1]) },
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(60000),
   });
   assert.equal(applyFixture.status, 200);
   const aliasResult = await applyFixture.json();
   assert.equal(aliasResult.ok, false);
   assert.equal(aliasResult.outcome.rolled_back, true);
+  assert.match(aliasResult.outcome.message, /桌面客户端原地更新失败/);
   assert.equal(aliasResult.state.update.state, 'rolled_back');
   assert.equal(aliasResult.state.update.pending_version, null);
   assert.equal(aliasResult.state.update.rollback_version, null);

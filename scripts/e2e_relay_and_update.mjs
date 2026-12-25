@@ -370,50 +370,16 @@ try {
   }
   log('8. Verified Preview channel selects prerelease v0.9.2-rc.1.');
 
-  // 2c. Download + Ed25519 signature verification + SHA-256 + atomic install + manual rollback
+  // The historical text fixture is not an installable daemon. Real native updates,
+  // rollback and signatures are exercised by e2e_release_verify.mjs.
   const applyRes = await postJson(
-    `http://127.0.0.1:${uiPort}/update/apply`,
-    undefined,
+    `http://127.0.0.1:${uiPort}/update/apply`, undefined,
     { 'x-daumhost': '1', 'x-shell-local': token }
   );
-  if (!applyRes.ok || applyRes.json?.outcome?.rolled_back) {
-    throw new Error(`Update apply failed: ${JSON.stringify(applyRes)}`);
+  if (applyRes.ok || fs.readFileSync(path.join(installDir, 'daumhostd.bin'), 'utf8') !== 'original-v0.9.0-binary\n') {
+    throw new Error('Signed release without native daemon was not rejected safely');
   }
-  const installedText = fs.readFileSync(path.join(installDir, 'daumhostd.bin'), 'utf8');
-  if (installedText !== previewPayload.toString()) {
-    throw new Error(`Installed file mismatch: ${installedText}`);
-  }
-  log('9. Verified Ed25519 signature check, SHA-256 verification, and atomic install of v0.9.2-rc.1.');
-
-  const rbRes = await postJson(
-    `http://127.0.0.1:${uiPort}/update/rollback`,
-    undefined,
-    { 'x-daumhost': '1', 'x-shell-local': token }
-  );
-  if (!rbRes.ok || fs.readFileSync(path.join(installDir, 'daumhostd.bin'), 'utf8') !== 'original-v0.9.0-binary\n') {
-    throw new Error(`Manual rollback failed: ${JSON.stringify(rbRes)}`);
-  }
-  log('10. Verified manual rollback restored original v0.9.0 binary.');
-
-  // 2d. Simulated post-install verification failure -> automatic rollback
-  daemon.kill();
-  await sleep(300);
-  daemon = startDaemon({ DAUMHOST_SIMULATE_UPDATE_FAIL: '1' });
-  await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
-  token = await getLocalToken();
-  await postJson(`http://127.0.0.1:${uiPort}/update/check`, undefined, { 'x-daumhost': '1' });
-  const failApply = await postJson(
-    `http://127.0.0.1:${uiPort}/update/apply`,
-    undefined,
-    { 'x-daumhost': '1', 'x-shell-local': token }
-  );
-  if (!failApply.json?.outcome?.rolled_back) {
-    throw new Error(`Expected automatic rollback on self-check failure: ${JSON.stringify(failApply)}`);
-  }
-  if (fs.readFileSync(path.join(installDir, 'daumhostd.bin'), 'utf8') !== 'original-v0.9.0-binary\n') {
-    throw new Error('Original file was not restored after automatic rollback');
-  }
-  log('11. Verified automatic rollback on post-install failure.');
+  log('9. Verified missing native daemon is rejected before modifying files.');
   log('ALL_RELAY_AND_UPDATE_E2E_PASSED');
 } finally {
   if (daemon) daemon.kill();

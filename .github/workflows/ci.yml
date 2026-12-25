@@ -130,6 +130,9 @@ jobs:
       - name: Run CLI + Daemon E2E regression tests
         run: node scripts/e2e_cli.mjs
 
+      - name: Build isolated previous-version updater test fixture
+        run: node scripts/build_update_test_fixture.mjs
+
       - name: Run isolated update-discovery and recovery regressions
         run: node scripts/e2e_update_check.mjs
 

@@ -386,6 +386,14 @@ jobs:
             --manifest release-assets/release.json \
             --assets-dir release-assets
 
+      - name: Build isolated previous-version updater fixture with public key only
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile previous-version updater fixture
+        env:
+          DAUMHOST_RELEASE_PUBLIC_KEY: ${{ vars.DAUMHOST_RELEASE_PUBLIC_KEY }}
+        run: node scripts/build_update_test_fixture.mjs
+
       - name: Verify built binary accepts signed manifest, restarts, and rolls back real failures
         shell: bash
         env:

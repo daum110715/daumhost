@@ -61,6 +61,7 @@ t_tauri=$(date +%s)
 echo "[colab-ci] Step 5/5: E2E & UI verification"
 DAUMHOSTD_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_cli.mjs
 DAUMHOSTD_BIN="${CARGO_TARGET_DIR}/release/daumhostd" node scripts/e2e_relay_and_update.mjs
+node scripts/build_update_test_fixture.mjs
 node scripts/e2e_release_verify.mjs --daemon "${CARGO_TARGET_DIR}/release/daumhostd"
 t_end=$(date +%s)
 

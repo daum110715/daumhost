@@ -934,28 +934,25 @@ impl DaemonApp {
                     if meta.len() == 0 {
                         return Err(CoreError::Internal(format!("installed file empty: {rel}")));
                     }
-                    // If the updated file is a native daumhostd binary, verify `--version` executes cleanly
-                    let is_daemon_bin = rel == "daumhostd" || rel == "daumhostd.exe";
-                    if entry.executable && is_daemon_bin {
-                        let header = fs::read(&p).ok().map(|b| b.into_iter().take(4).collect::<Vec<u8>>());
-                        let is_native = match header.as_deref() {
-                            Some([0x7f, b'E', b'L', b'F']) => cfg!(unix),
-                            Some([b'M', b'Z', ..]) => cfg!(windows),
-                            _ => false,
-                        };
-                        if is_native {
-                            let out = std::process::Command::new(&p)
-                                .arg("--version")
-                                .output()
-                                .map_err(|e| {
-                                    CoreError::Internal(format!("failed executing updated {rel}: {e}"))
-                                })?;
-                            if !out.status.success() {
-                                return Err(CoreError::Internal(format!(
-                                    "updated {rel} --version exited with {:?}",
-                                    out.status.code()
-                                )));
-                            }
+                    let daemon_rel = if cfg!(windows) { "daumhostd.exe" } else { "daumhostd" };
+                    if rel == daemon_rel {
+                        let out = std::process::Command::new(&p)
+                            .arg("--version")
+                            .output()
+                            .map_err(|e| CoreError::Internal(format!("failed executing updated {rel}: {e}")))?;
+                        if !out.status.success() {
+                            return Err(CoreError::Internal(format!(
+                                "updated {rel} --version exited with {:?}", out.status.code()
+                            )));
+                        }
+                        let reported = std::str::from_utf8(&out.stdout)
+                            .map_err(|_| CoreError::Denied("新版后台报告的版本不是 UTF-8".into()))?;
+                        let expected = format!("daumhostd {}", manifest.version);
+                        if reported.trim() != expected {
+                            return Err(CoreError::Denied(format!(
+                                "新版后台版本与签名清单不一致，期望 {}",
+                                manifest.version
+                            )));
                         }
                     }
                 }
